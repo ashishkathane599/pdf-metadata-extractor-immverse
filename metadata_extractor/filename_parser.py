@@ -59,6 +59,19 @@ def parse_filename(path: str) -> dict:
             title = _clean(parts[0])
             author = candidate
 
+    # Trailing '<title> of <Author>' naming (e.g. 'Anvaya Tippani in Gadadhari
+    # of Gadadhar Bhattacharya'); a following 'in ...' names the commented work.
+    if not author:
+        of_match = re.search(r"\bof\s+([A-Za-z][A-Za-z .]{2,40})$", remainder, re.IGNORECASE)
+        if of_match:
+            candidate = re.split(
+                r"\s+in\s+", of_match.group(1).strip(), maxsplit=1, flags=re.IGNORECASE
+            )[0].strip()
+            base = _clean(remainder[: of_match.start()])
+            if _looks_like_name(candidate) and len(base.split()) >= 2:
+                title = base
+                author = candidate
+
     title = _clean(title.replace("_", " "))
     return {
         "book_id": book_id,

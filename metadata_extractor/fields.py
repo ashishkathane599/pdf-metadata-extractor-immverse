@@ -88,7 +88,7 @@ DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
 # Invalid Devanagari: virama directly followed by a vowel sign (broken conjuncts
 # typical of noisy Sanskrit OCR such as 'क्ृत').
 DEVANAGARI_GARBLED_RE = re.compile(r"्[\u093E-\u094A\u094C\u0943\u0949\u0902\u0903]")
-JUNK_CHARS_RE = re.compile(r"['\"`|~^_@#*{}\[\]<>]")
+JUNK_CHARS_RE = re.compile(r"['\"`|~^_@#*{}\[\]<>!]")
 
 
 def garble_score(text: str) -> float:
@@ -115,9 +115,15 @@ SANSKRIT_MARKERS = {
 }
 
 SLIP_LINE_RE = re.compile(
-    r"^\s*(Title|Author|Subject|Language|Pages|Publication\s+Year|Barcode)\s*[-–:]\s*(.*?)\s*$",
+    r"^\s*(Title|Author|Subject|Creator|Language|Pages|Publication\s+Year|Barcode)\s*[-–:]\s*(.*?)\s*$",
     re.IGNORECASE,
 )
+# Possessive title-page style: "<AUTHOR>'S" on its own line, or
+# "<AUTHOR>'S <TITLE>" inline ('S / 's / ’S; OCR keeps the apostrophe).
+POSSESSIVE_INLINE_RE = re.compile(r"^(.{3,60}?)[''’]S\.?\s+(.{3,60})$", re.IGNORECASE)
+POSSESSIVE_LINE_RE = re.compile(r"^(.{3,60}?)[''’]S\.?\s*$", re.IGNORECASE)
+OF_LINE_VARIANTS = {"OF", "0F", "O F", "OF'", "OF."}
+DANDA_RE = re.compile(r"[।॥]")
 
 SOURCE_PATTERNS = [
     (re.compile(r"eGangotri", re.IGNORECASE), "eGangotri"),
@@ -196,6 +202,8 @@ def is_plausible_author(text: str) -> bool:
         return False
     if CREDENTIAL_RE.search(stripped):
         return False
+    if re.search(r"\d", stripped):
+        return False
     if re.search(r"[:()\[\]{}]", stripped):
         return False
     if re.search(r"\bby\b", stripped, re.IGNORECASE):
@@ -252,11 +260,17 @@ def _looks_like_title(text: str) -> bool:
         return False
     if NOTICE_WORDS_RE.search(t):
         return False
+    if DANDA_RE.search(t):
+        return False
+    if len(DEVANAGARI_RE.findall(t)) > 0 and len(t.split()) > 6:
+        return False
     if garble_score(t) > 0.04:
         return False
     if NON_TITLE_RE.search(t):
         return False
     if re.search(r"\.\s+\w", t):
+        return False
+    if t.upper() in {"THE", "A", "AN", "BY", "OF", "OR", "TO"}:
         return False
     first = t[0]
     if first.isascii() and first.islower():
@@ -267,9 +281,10 @@ def _looks_like_title(text: str) -> bool:
         return False
     if ROLE_RE.search(t) or IMPRINT_RE.search(t):
         return False
-    if is_plausible_author(t) and author_confidence(t) >= 70 and len(t.split()) <= 3:
-        return False
-    if is_plausible_author(t) and len(t.split()) <= 6 and not _is_sentence_like(t):
+    # Author plausibility with ':' relaxed (real titles contain colons);
+    # digits still disqualify, so shelf-marks and junk stay out.
+    t_relaxed = t.replace(":", "-")
+    if is_plausible_author(t_relaxed) and len(t.split()) <= 6 and not _is_sentence_like(t):
         return True
     return False
 
@@ -295,6 +310,12 @@ def match_role(line: str) -> tuple[str, str] | None:
     return None
 
 
+def _clean_author_name(text: str) -> str:
+    t = _clean_line(text).strip(" .,-–")
+    t = re.sub(r"[''’]S\.?$", "", t, flags=re.IGNORECASE)
+    return t.strip()
+
+
 def extract_title_author_from_page(page_text: str) -> dict:
     """Extract title / author / editor from one title-page text block.
 
@@ -312,11 +333,13 @@ def extract_title_author_from_page(page_text: str) -> dict:
 
     i = 0
     title_lines = []
+    author_idx = None
     while i < len(lines):
         line = lines[i]
         upper = line.upper().strip(" .:;,")
+        compact = re.sub(r"\s+", "", upper)
 
-        if upper == "OF":
+        if compact in {"OF", "0F"}:
             j = i + 1
             while j < len(lines):
                 cand = lines[j]
@@ -327,10 +350,42 @@ def extract_title_author_from_page(page_text: str) -> dict:
                     j += 1
                     continue
                 if is_plausible_author(cand):
-                    result["author"] = cand.strip(" .,")
+                    if not result["author"]:
+                        result["author"] = _clean_author_name(cand)
+                        author_idx = i
                 break
             i += 1
             continue
+
+        if re.match(r"^O\s?F\s*[:.]?\s+\S", line):
+            rest = re.sub(r"^O\s?F\s*[:.]?\s+", "", line).strip(" .,")
+            if is_plausible_author(rest):
+                if not result["author"]:
+                    result["author"] = _clean_author_name(rest)
+                    author_idx = i
+            i += 1
+            continue
+
+        poss_line = POSSESSIVE_LINE_RE.match(line)
+        poss_inline = POSSESSIVE_INLINE_RE.match(line)
+        if poss_inline and not _is_sentence_like(line):
+            cand = _clean_author_name(poss_inline.group(1))
+            if is_plausible_author(cand):
+                if not result["author"]:
+                    result["author"] = cand
+                    author_idx = i
+                if not result["title"] and _looks_like_title(poss_inline.group(2)):
+                    result["title"] = _clean_line(poss_inline.group(2))
+                i += 1
+                continue
+        elif poss_line:
+            cand = _clean_author_name(poss_line.group(1))
+            if is_plausible_author(cand):
+                if not result["author"]:
+                    result["author"] = cand
+                    author_idx = i
+                i += 1
+                continue
 
         if upper == "OR":
             j = i + 1
@@ -374,6 +429,7 @@ def extract_title_author_from_page(page_text: str) -> dict:
             rest = _clean_line(by_m.group(1))
             if rest and is_plausible_author(rest):
                 result["author"] = rest.strip(" .,")
+                author_idx = i
             else:
                 j = i + 1
                 collected = []
@@ -390,6 +446,7 @@ def extract_title_author_from_page(page_text: str) -> dict:
                     break
                 if collected:
                     result["author"] = ", ".join(collected)
+                    author_idx = i
                 i = j
                 continue
             i += 1
@@ -401,18 +458,32 @@ def extract_title_author_from_page(page_text: str) -> dict:
             if is_plausible_author(right) and not _is_sentence_like(right):
                 if not result["author"]:
                     result["author"] = right
+                    author_idx = i
                 if not result["title"] and _looks_like_title(left):
                     result["title"] = left
                 i += 1
                 continue
 
         if not result["title"] and _looks_like_title(line) and not _is_sentence_like(line):
-            title_lines.append(line)
+            words = line.split()
+            person_like = (
+                is_plausible_author(line)
+                and author_confidence(line) >= 70
+                and len(words) <= 3
+            )
+            title_lines.append((i, line, person_like))
         i += 1
 
     if title_lines:
-        best = max(title_lines, key=lambda l: len(l))
-        result["title"] = best
+        if result["author"] and author_idx is not None:
+            # A title normally precedes the author marker (OF / BY / 'S);
+            # fall back to all candidates only when nothing preceded it.
+            pre = [t for t in title_lines if t[0] < author_idx]
+            pool = pre or title_lines
+        else:
+            pool = [t for t in title_lines if not t[2]] or title_lines
+        best = max(pool, key=lambda t: len(t[1]))
+        result["title"] = best[1]
     return result
 
 

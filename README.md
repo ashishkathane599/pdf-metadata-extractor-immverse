@@ -58,13 +58,24 @@ python extract_metadata.py /data/eGangotri/sanskrit -o metadata.xlsx --langs san
    recorded in Remarks instead).
 3. **Field extraction** (`fields.py`):
    - Author precedence: **filename author (trusted) -> catalog slip ->
-     inside the PDF**. Inside the PDF the author is looked for in the layouts
-     `<TITLE> / OF / <AUTHOR>` (standalone `OF` line or inline
-     `<title> of <author>`), `BY <AUTHOR>` (inline or next line) and
-     `OR <alternative title>`. **If no author is found anywhere, the field is
-     left blank** — never fabricated, never flagged as an error.
-   - Catalog slips: `Title - X`, `Author - Y`, `Subject - Z`, `Language - L`,
-     `Pages - N`, `Publication Year - Y`, `Barcode : N`.
+     inside the PDF**. Inside the PDF the author is looked for in these
+     layouts:
+     - `<TITLE> / OF / <AUTHOR>` (standalone `OF` line — OCR variants like
+       `oF`/`0F` included — or inline `<title> of <author>`)
+     - `<AUTHOR>'S / <TITLE>` (possessive style, standalone or inline)
+     - `BY <AUTHOR>` (inline or next line), `OR <alternative title>`
+     A missing author triggers an **adaptive re-pass at 300 dpi** over the
+     first pages (low-confidence scans often reveal the author only then).
+     **If no author is found anywhere, the field is left blank** — never
+     fabricated, never flagged as an error.
+   - Filenames may also name the author as a trailing
+     `<title> of <Author>` (e.g. `Anvaya Tippani in Gadadhari of Gadadhar
+     Bhattacharya`), which is picked up by the filename parser.
+   - Catalog slips: `Title - X`, `Author - Y`, `Subject - Z`, `Creator - C`,
+     `Language - L`, `Pages - N`, `Publication Year - Y`, `Barcode : N`.
+   - **Devanagari prose lines, danda-marked text and shelf-marks are rejected
+     as titles**; title-page candidates are scored by length, author-page
+     context and OCR confidence.
    - **Role lines are never authors**: `EDITED BY`, `TRANSLATED BY`,
      `COMMENTATOR`, prefaces, etc. are recorded in Remarks (fuzzy-matched, so
      OCR garble like `MDITED BY` still counts). A found editor/translator is

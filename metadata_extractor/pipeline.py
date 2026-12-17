@@ -63,7 +63,7 @@ def build_row(path: str, sr_no: int, langs: str, dpi: int, nas_prefix: str = "")
             continue
         if text_sources.is_notice_page(page_text):
             continue
-        gate = 70 if fields.DEVANAGARI_RE.search(page_text) else 55
+        gate = 60 if fields.DEVANAGARI_RE.search(page_text) else 55
         if p.get("ocr_conf") is not None and p["ocr_conf"] < gate:
             continue
         res = fields.extract_title_author_from_page(page_text)
@@ -71,7 +71,7 @@ def build_row(path: str, sr_no: int, langs: str, dpi: int, nas_prefix: str = "")
         res["_page"] = p["number"]
         page_results.append(res)
 
-    page_title, page_title_score = "", -1
+    page_title, page_title_score, page_title_res = "", -1, None
     for res in page_results:
         cand = fields.normalize_title(res["title"])
         if not cand:
@@ -79,8 +79,10 @@ def build_row(path: str, sr_no: int, langs: str, dpi: int, nas_prefix: str = "")
         score = len(cand)
         if res["author"] or res["editor"] or res["translator"] or res["alt_title"]:
             score += 40
+        if res["_conf"] is not None:
+            score += res["_conf"]
         if score > page_title_score:
-            page_title, page_title_score = cand, score
+            page_title, page_title_score, page_title_res = cand, score, res
 
     if not title:
         if slip.get("title"):
@@ -89,7 +91,11 @@ def build_row(path: str, sr_no: int, langs: str, dpi: int, nas_prefix: str = "")
         elif page_title and len(page_title) >= 4:
             title = page_title
             title_source = "title page"
-    elif page_title and fields._clean_line(page_title).lower() != fields._clean_line(title).lower():
+    elif (page_title
+          and fields._clean_line(page_title).lower() != fields._clean_line(title).lower()
+          and page_title_res is not None
+          and (page_title_res["author"] or page_title_res["editor"]
+               or page_title_res["translator"] or page_title_res["alt_title"])):
         remarks.append(f"Title in book: {page_title}")
 
     # --------------------------------------------------------------- author
@@ -108,6 +114,26 @@ def build_row(path: str, sr_no: int, langs: str, dpi: int, nas_prefix: str = "")
                 c = fields.author_confidence(cand)
                 if c > author_conf:
                     author, author_conf = cand, c
+
+    # Adaptive retry: no author anywhere -> re-OCR the first pages at 300 dpi
+    # with a relaxed gate; scans with small or degraded title fonts often
+    # surface the author only on the second pass.
+    if not author and doc.n_pages and not doc.error:
+        for page_number in range(min(5, doc.n_pages)):
+            retry_text, retry_conf, _ = text_sources.ocr_page_at(
+                path, page_number, dpi=max(dpi, 300), langs=langs)
+            if not retry_text or text_sources.is_notice_page(retry_text):
+                continue
+            gate = 60 if fields.DEVANAGARI_RE.search(retry_text) else 50
+            if retry_conf < gate:
+                continue
+            res = fields.extract_title_author_from_page(retry_text)
+            cand = fields._clean_line(res["author"]).strip(" .,")
+            if cand and fields.is_plausible_author(cand):
+                author = cand
+                author_conf = max(author_conf, fields.author_confidence(cand) - 10)
+                remarks.append("author recovered via 300-dpi OCR re-pass")
+                break
     for res in page_results:
         if res["editor"]:
             remarks.append(f"Editor: {res['editor']}")

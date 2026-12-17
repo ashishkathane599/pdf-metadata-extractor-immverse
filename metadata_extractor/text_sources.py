@@ -167,6 +167,22 @@ def full_text(doc_info: ScopedDoc) -> str:
     return "\n".join(chunks)
 
 
+def ocr_page_at(path: str, page_number: int, dpi: int = 300, langs: str = OCR_LANGS) -> tuple[str, float, int]:
+    """Re-OCR a single page at a higher DPI (adaptive retry for low-confidence
+    title pages).  Returns (text, mean word confidence, word count)."""
+    doc = pymupdf.open(path)
+    try:
+        if doc.needs_pass and not doc.authenticate(""):
+            return "", 0.0, 0
+        pix = doc[page_number].get_pixmap(dpi=dpi)
+        text, conf, n_words = _ocr_tsv(pix.tobytes("png"), langs)
+        return text.strip(), conf, n_words
+    except Exception:
+        return "", 0.0, 0
+    finally:
+        doc.close()
+
+
 def _repeated_lines(doc_info: ScopedDoc, min_pages: int = 3) -> set[str]:
     """Lines (watermarks, stamps) printed identically on many scoped pages."""
     from collections import Counter

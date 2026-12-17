@@ -1,0 +1,51 @@
+#!/usr/bin/env python3
+"""CLI: extract metadata from PDF folders into an Excel workbook.
+
+Usage:
+    python extract_metadata.py <input_folder> [-o output.xlsx] [--langs san+eng]
+                               [--dpi 200] [--nas-prefix "//NAS/books"]
+"""
+
+import argparse
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from metadata_extractor import pipeline
+from metadata_extractor.excel_export import export
+
+
+def main():
+    ap = argparse.ArgumentParser(description="PDF metadata extractor (first 5 + last 2 pages)")
+    ap.add_argument("input", help="Folder containing PDFs (scanned recursively)")
+    ap.add_argument("-o", "--output", default=None, help="Output .xlsx path")
+    ap.add_argument("--langs", default="san+eng", help="Tesseract languages, e.g. san+eng, hin, mar")
+    ap.add_argument("--dpi", type=int, default=200, help="OCR render DPI")
+    ap.add_argument("--nas-prefix", default="", help="Optional NAS URL prefix for the 'NAS link' column")
+    args = ap.parse_args()
+
+    if not os.path.isdir(args.input):
+        print(f"error: not a folder: {args.input}", file=sys.stderr)
+        sys.exit(2)
+
+    out = args.output or os.path.join(
+        os.path.dirname(os.path.abspath(args.input)) or ".",
+        f"book_metadata_{os.path.basename(os.path.normpath(args.input))}.xlsx")
+    if os.path.isdir(args.input) and not args.output:
+        out = os.path.join(os.path.abspath(args.input), "..",
+                           f"{os.path.basename(os.path.normpath(args.input))}_metadata.xlsx")
+        out = os.path.normpath(out)
+
+    rows = pipeline.process_folder(args.input, args.langs, args.dpi, args.nas_prefix)
+    total, review = export(rows, out)
+    print(f"Processed {total} PDFs -> {out}")
+    print(f"  Book Metadata: {total} rows")
+    print(f"  Needs Review : {review} rows")
+    for r in rows:
+        if r.get("_review"):
+            print(f"    - [{r['Sr. no.']}] {r['Name']}: {r['_reason']} (missing: {r['_missing']})")
+
+
+if __name__ == "__main__":
+    main()

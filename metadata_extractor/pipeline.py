@@ -1,0 +1,232 @@
+"""Per-file orchestration: scoped scan -> field extraction -> metadata row."""
+
+import datetime
+import os
+
+from . import fields, filename_parser, text_sources
+
+COLUMNS = [
+    "Name", "Sr. no.", "Website Link", "BookID", "Name of the Book", "Publisher",
+    "Number of Pages", "Name of the Author", "Year of Publishing", "Language",
+    "Format", "Book/ Manuscript Digitized By", "Source of the data", "Script",
+    "Subject", "State", "Readablity", "Downloaded", "Blank Pages", "File Type",
+    "Final Data Extraction", "Q&A Formation", "Training Status", "Remarks",
+    "Date", "NAS link",
+]
+
+
+def _title_case_fix(title: str) -> str:
+    t = fields.normalize_title(title)
+    return t
+
+
+def build_row(path: str, sr_no: int, langs: str, dpi: int, nas_prefix: str = "") -> dict:
+    fname = filename_parser.parse_filename(path)
+    doc = text_sources.scan_pdf(path, langs=langs, dpi=dpi)
+    text = text_sources.full_text(doc)
+    slip = fields.parse_slip(text)
+
+    row = {c: "" for c in COLUMNS}
+    review, missing, remarks = [], [], []
+
+    row["Name"] = fname["original_name"]
+    row["Sr. no."] = sr_no
+    row["BookID"] = fname["book_id"] or slip.get("barcode", "")
+    row["Number of Pages"] = doc.n_pages if doc.n_pages else ""
+    row["Format"] = "PDF"
+    row["Date"] = datetime.date.today().isoformat()
+    row["Downloaded"] = "Yes"
+    row["Q&A Formation"] = "Pending"
+    row["Training Status"] = "Pending"
+
+    if doc.error:
+        row["File Type"] = "Corrupt PDF" if "password" not in doc.error else "Password-protected PDF"
+        row["Final Data Extraction"] = "Failed"
+        review.append(f"file unreadable: {doc.error}")
+        missing.extend(["Name of the Book", "Name of the Author", "Year of Publishing"])
+        row["Remarks"] = "; ".join(review)
+        row["_review"] = True
+        row["_reason"] = "; ".join(review)
+        row["_missing"] = ", ".join(missing)
+        return row
+
+    row["File Type"] = "PDF (scanned)" if any(
+        p["ocr_text"] and not p["text"] for p in doc.pages) else "PDF"
+
+    # ---------------------------------------------------------------- title
+    title = _title_case_fix(fname["title"])
+    title_source = "filename"
+    if slip.get("title"):
+        title = fields.normalize_title(slip["title"])
+        title_source = "slip"
+
+    page_results = []
+    for p in doc.pages:
+        page_text = p["text"] or p["ocr_text"]
+        if not page_text or p["blank"]:
+            continue
+        if text_sources.is_notice_page(page_text):
+            continue
+        gate = 70 if fields.DEVANAGARI_RE.search(page_text) else 55
+        if p.get("ocr_conf") is not None and p["ocr_conf"] < gate:
+            continue
+        res = fields.extract_title_author_from_page(page_text)
+        res["_conf"] = p["ocr_conf"]
+        res["_page"] = p["number"]
+        page_results.append(res)
+
+    page_title, page_title_score = "", -1
+    for res in page_results:
+        cand = fields.normalize_title(res["title"])
+        if not cand:
+            continue
+        score = len(cand)
+        if res["author"] or res["editor"] or res["translator"] or res["alt_title"]:
+            score += 40
+        if score > page_title_score:
+            page_title, page_title_score = cand, score
+    if not slip.get("title") and page_title and (not title or title_source == "filename"):
+        if len(page_title) >= 4:
+            title = page_title
+            title_source = "title page"
+
+    # --------------------------------------------------------------- author
+    author, author_conf = "", 0
+    for res in page_results:
+        cand = fields._clean_line(res["author"]).strip(" .,")
+        if cand and fields.is_plausible_author(cand):
+            c = fields.author_confidence(cand)
+            if c > author_conf:
+                author, author_conf = cand, c
+    if fname["author"] and not author:
+        if fields.is_plausible_author(fname["author"]):
+            author = fields._clean_line(fname["author"]).strip(" .,")
+            author_conf = max(author_conf, 45)
+    if slip.get("author") and not author:
+        cand = fields._clean_line(slip["author"]).strip(" .,")
+        if fields.is_plausible_author(cand):
+            author = cand
+            author_conf = max(author_conf, 55)
+    for res in page_results:
+        if res["editor"]:
+            remarks.append(f"Editor: {res['editor']}")
+        if res["translator"]:
+            remarks.append(f"Translator: {res['translator']}")
+        if res["alt_title"]:
+            remarks.append(f"Alt title: {res['alt_title']}")
+
+    # ---------------------------------------------------------------- rest
+    publisher = fields.extract_publisher(text)
+    year, year_note = fields.extract_year(text)
+    signal_text = text_sources.content_text(doc)
+    script, language = fields.detect_script_and_language(signal_text, slip.get("language", ""))
+    source = fields.detect_source(text)
+    state = fields.detect_state(text)
+    blanks = text_sources.blank_count(doc)
+    scanned = len(doc.pages)
+    weighted = [(p["ocr_conf"], p.get("ocr_words", 0)) for p in doc.pages
+                if p["ocr_conf"] is not None and p.get("ocr_words", 0) >= 8]
+    if weighted:
+        total_words = sum(n for _, n in weighted)
+        mean_conf = sum(c * n for c, n in weighted) / total_words if total_words else None
+    else:
+        mean_conf = None
+
+    row["Name of the Book"] = title
+    row["Name of the Author"] = author
+    row["Publisher"] = publisher
+    row["Year of Publishing"] = year
+    row["Language"] = language
+    row["Script"] = script
+    row["Book/ Manuscript Digitized By"] = source if source in (
+        "eGangotri", "Dharmartha Trust J&K") else ""
+    row["Source of the data"] = source
+    row["State"] = state
+    row["Blank Pages"] = f"{blanks} of {scanned} scanned"
+    if year_note:
+        remarks.append(year_note)
+    if slip.get("pages") and doc.n_pages:
+        try:
+            if abs(int(slip["pages"]) - doc.n_pages) <= 2:
+                remarks.append("page count matches catalog slip")
+        except ValueError:
+            pass
+
+    # ---------------------------------------------------------- readability
+    has_text_layer = any(len(p["text"]) >= text_sources.MIN_TEXT_CHARS
+                         for p in doc.pages)
+    if mean_conf is None:
+        readability = "Good" if has_text_layer else "Partial"
+    elif mean_conf >= 75:
+        readability = "Good"
+    elif mean_conf >= 50:
+        readability = "Partial"
+    else:
+        readability = "Poor"
+    row["Readablity"] = readability
+
+    # --------------------------------------------------------------- review
+    if not title:
+        missing.append("Name of the Book")
+        review.append("title not found")
+    if not author:
+        missing.append("Name of the Author")
+        review.append("author not found (editor/translators excluded by design)"
+                      if remarks else "author not found")
+    if not year:
+        missing.append("Year of Publishing")
+    if not language:
+        missing.append("Language")
+    if readability == "Poor":
+        review.append("OCR quality poor")
+    if doc.encrypted:
+        review.append("opened with empty password")
+
+    row["Final Data Extraction"] = "Done" if title and author else "Partial"
+    row["Remarks"] = "; ".join(remarks)
+
+    confidence = 100
+    if not title:
+        confidence -= 30
+    if not author:
+        confidence -= 30
+    if not year:
+        confidence -= 10
+    if not language:
+        confidence -= 10
+    if readability == "Poor":
+        confidence -= 15
+    elif readability == "Partial":
+        confidence -= 5
+    row["_confidence"] = confidence
+    row["_review"] = bool(review) or confidence < 60
+    row["_reason"] = "; ".join(review) if review else "low confidence"
+    row["_missing"] = ", ".join(dict.fromkeys(missing))
+    if nas_prefix:
+        row["NAS link"] = nas_prefix.rstrip("/") + "/" + os.path.relpath(path)
+    return row
+
+
+def process_folder(root: str, langs: str, dpi: int, nas_prefix: str = "") -> list[dict]:
+    pdfs = []
+    for dirpath, _dirs, files in os.walk(root):
+        for f in sorted(files):
+            if f.lower().endswith(".pdf"):
+                pdfs.append(os.path.join(dirpath, f))
+    pdfs.sort()
+    rows = []
+    for i, path in enumerate(pdfs, 1):
+        try:
+            rows.append(build_row(path, i, langs, dpi, nas_prefix))
+        except Exception as exc:
+            row = {c: "" for c in COLUMNS}
+            row.update({
+                "Name": os.path.splitext(os.path.basename(path))[0],
+                "Sr. no.": i, "Format": "PDF", "File Type": "Corrupt PDF",
+                "Final Data Extraction": "Failed", "Date": datetime.date.today().isoformat(),
+                "Remarks": f"unexpected error: {exc.__class__.__name__}",
+                "_review": True, "_reason": f"unexpected error: {exc}",
+                "_missing": "all fields",
+            })
+            rows.append(row)
+    return rows

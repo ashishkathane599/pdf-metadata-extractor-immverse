@@ -1,0 +1,211 @@
+"""Scoped page scanning: first 5 + last 2 pages only.
+
+For every page in scope we collect:
+  - embedded text (digital / hybrid PDFs)
+  - OCR text (scanned pages with a rendered ink footprint but no text layer)
+  - blank-page evidence (no text AND <0.2% dark pixels when rendered)
+  - mean OCR word confidence (drives the Readablity column)
+"""
+
+import io
+import subprocess
+
+import pymupdf
+
+OCR_LANGS = "san+eng"
+OCR_DPI = 200
+BLANK_INK_RATIO = 0.002
+MIN_TEXT_CHARS = 40
+
+
+def _ocr_tsv(png_bytes: bytes, langs: str) -> tuple[str, float]:
+    """Run tesseract, return (text, mean word confidence 0-100).
+
+    Words are re-grouped into lines via the TSV block/par/line indexes so that
+    title-page layout (standalone 'OF', 'BY <name>' lines) is preserved.
+    """
+    proc = subprocess.run(
+        ["tesseract", "stdin", "stdout", "-l", langs, "--psm", "3", "tsv"],
+        input=png_bytes, capture_output=True,
+    )
+    lines = proc.stdout.decode("utf-8", "replace").splitlines()
+    grouped: dict[tuple, list[tuple[int, str]]] = {}
+    confs, word_count = [], 0
+    for line in lines[1:]:
+        cols = line.split("\t")
+        if len(cols) < 12 or cols[-1].strip() == "":
+            continue
+        try:
+            conf = float(cols[10])
+        except ValueError:
+            continue
+        if conf < 0:
+            continue
+        try:
+            key = (int(cols[2]), int(cols[3]), int(cols[4]))
+        except ValueError:
+            key = (0, 0, len(grouped))
+        grouped.setdefault(key, []).append((int(cols[5]), cols[11]))
+        confs.append(conf)
+        word_count += 1
+    text_lines = []
+    for key in sorted(grouped):
+        words = [w for _, w in sorted(grouped[key])]
+        text_lines.append(" ".join(words))
+    text = "\n".join(text_lines)
+    mean_conf = sum(confs) / len(confs) if confs else 0.0
+    return text, mean_conf, word_count
+
+
+def _ink_ratio(pix) -> float:
+    sample = pix.color_topusage()
+    # color_topusage returns (share, color); ink = 1 - share of dominant color
+    return 1.0 - sample[0] if sample else 0.0
+
+
+def _ink_ratio_grayscale(doc, page) -> float:
+    """Cheap darkness measure on a small render (blank-page detection)."""
+    pix = page.get_pixmap(dpi=50, colorspace=pymupdf.csGRAY)
+    hist = [0] * 256
+    data = pix.samples
+    for b in data:
+        hist[b] += 1
+    total = pix.width * pix.height
+    dark = sum(hist[:160])
+    return dark / total if total else 0.0
+
+
+class ScopedDoc:
+    def __init__(self):
+        self.pages = []          # list of dicts: number, text, ocr_text, blank, ocr_conf
+        self.n_pages = 0
+        self.error = ""          # "" | "password-protected" | "corrupt" | other message
+        self.encrypted = False
+
+
+def scope_indexes(n_pages: int) -> list[int]:
+    head = list(range(min(5, n_pages)))
+    tail = list(range(max(5, n_pages - 2), n_pages)) if n_pages > 5 else []
+    seen, out = set(), []
+    for i in head + tail:
+        if i not in seen:
+            seen.add(i)
+            out.append(i)
+    return out
+
+
+def scan_pdf(path: str, langs: str = OCR_LANGS, dpi: int = OCR_DPI) -> ScopedDoc:
+    doc_info = ScopedDoc()
+    try:
+        doc = pymupdf.open(path)
+    except Exception as exc:
+        doc_info.error = f"cannot open: {exc.__class__.__name__}"
+        return doc_info
+
+    if doc.needs_pass:
+        doc_info.encrypted = True
+        if not doc.authenticate(""):
+            doc_info.error = "password-protected"
+            doc.close()
+            return doc_info
+
+    try:
+        doc_info.n_pages = doc.page_count
+        for idx in scope_indexes(doc.page_count):
+            page = doc[idx]
+            text = (page.get_text() or "").strip()
+            ink = _ink_ratio_grayscale(doc, page)
+            blank = len(text) < 2 and ink < BLANK_INK_RATIO
+            doc_info.pages.append({
+                "number": idx,
+                "text": text,
+                "ocr_text": "",
+                "ocr_conf": None,
+                "blank": blank,
+                "ink": ink,
+            })
+
+        # Second pass: OCR pages whose *effective* text (minus repeated
+        # watermark/stamp lines printed on many pages) is too thin.
+        repeated = _repeated_lines(doc_info)
+        for entry in doc_info.pages:
+            effective = "\n".join(
+                line for line in entry["text"].splitlines()
+                if " ".join(line.split()).strip().lower() not in repeated
+            ).strip()
+            needs_ocr = (
+                not entry["blank"]
+                and entry["ink"] >= BLANK_INK_RATIO
+                and len(effective) < MIN_TEXT_CHARS
+            )
+            if needs_ocr:
+                try:
+                    page = doc[entry["number"]]
+                    pix = page.get_pixmap(dpi=dpi)
+                    png = pix.tobytes("png")
+                    ocr_text, conf, n_words = _ocr_tsv(png, langs)
+                    entry["ocr_text"] = ocr_text.strip()
+                    entry["ocr_conf"] = round(conf, 1)
+                    entry["ocr_words"] = n_words
+                except Exception as exc:
+                    entry["ocr_error"] = str(exc)
+    except Exception as exc:
+        doc_info.error = f"read error: {exc.__class__.__name__}"
+    finally:
+        doc.close()
+    return doc_info
+
+
+def full_text(doc_info: ScopedDoc) -> str:
+    """All text (embedded + OCR) from the scoped pages, for signal mining."""
+    chunks = []
+    for p in doc_info.pages:
+        if p["text"]:
+            chunks.append(p["text"])
+        if p["ocr_text"]:
+            chunks.append(p["ocr_text"])
+    return "\n".join(chunks)
+
+
+def _repeated_lines(doc_info: ScopedDoc, min_pages: int = 3) -> set[str]:
+    """Lines (watermarks, stamps) printed identically on many scoped pages."""
+    from collections import Counter
+    counts = Counter()
+    for p in doc_info.pages:
+        seen = set()
+        for line in (p["text"] or "").splitlines() + p["ocr_text"].splitlines():
+            norm = " ".join(line.split()).strip()
+            if len(norm) > 8:
+                seen.add(norm.lower())
+        counts.update(seen)
+    return {line for line, n in counts.items() if n >= min_pages}
+
+
+def content_text(doc_info: ScopedDoc) -> str:
+    """Scoped text with repeated watermark/stamp lines removed."""
+    repeated = _repeated_lines(doc_info)
+    chunks = []
+    for p in doc_info.pages:
+        for line in (p["text"] or "").splitlines() + p["ocr_text"].splitlines():
+            norm = " ".join(line.split()).strip()
+            if norm and norm.lower() not in repeated:
+                chunks.append(norm)
+    return "\n".join(chunks)
+
+
+def is_notice_page(text: str) -> bool:
+    """Google Books / HathiTrust / DLI / library-stamp boilerplate: no book metadata."""
+    low = text.lower()
+    strong = [
+        "digital copy", "public domain", "non-commercial", "google-digitized",
+        "terms of use", "should be returned", "date due", "library card",
+        "borrower", "preserved for generations",
+    ]
+    weak = ["copyright", "discoverable", "please do not remove", "removal"]
+    if any(m in low for m in strong):
+        return True
+    return sum(1 for m in weak if m in low) >= 2
+
+
+def blank_count(doc_info: ScopedDoc) -> int:
+    return sum(1 for p in doc_info.pages if p["blank"])

@@ -1,0 +1,120 @@
+# PDF Book-Metadata Extraction System
+
+Extracts structured metadata from collections of PDF files (books and
+manuscripts) by scanning **only the first 5 pages and the last 2 pages** of
+each PDF, and exports the results into an Excel workbook with two sheets:
+**Book Metadata** (every file) and **Needs Review** (rows a human should check).
+
+Handles printed/digital-text PDFs, scanned PDFs, hybrid PDFs, and manuscripts
+(including catalog-slip manuscripts and handwritten/unlabeled ones), across
+Sanskrit, Hindi, Marathi and English in Devanagari, Latin transliteration with
+ISO 15919 diacritics (Ā, Ī, Ū, Ṛ, Ṝ, Ḷ, Ḹ, Ṅ, Ñ, Ṭ, Ḍ, Ṇ, Ś, Ṣ, Ḥ), and other
+Indic scripts. Corrupted, empty and password-protected files are detected and
+routed to Needs Review instead of crashing the run.
+
+## Requirements
+
+- Python 3.10+
+- Tesseract OCR with the languages you need:
+  ```bash
+  sudo apt-get install tesseract-ocr tesseract-ocr-san tesseract-ocr-hin tesseract-ocr-mar
+  ```
+
+```bash
+pip install -r requirements.txt
+```
+
+## Usage
+
+```bash
+python extract_metadata.py <folder-with-pdfs> [-o output.xlsx] [--langs san+eng] [--dpi 200] [--nas-prefix "//NAS/books"]
+```
+
+- `<folder-with-pdfs>` is scanned recursively; every `*.pdf` becomes one row.
+- `--langs` is passed to Tesseract (default `san+eng`; add `hin`, `mar`, ...).
+- `--nas-prefix` fills the `NAS link` column with the file's path under your
+  NAS mount prefix.
+- Output defaults to `<folder>_metadata.xlsx` next to the folder.
+
+Example:
+
+```bash
+python extract_metadata.py /data/eGangotri/sanskrit -o metadata.xlsx --langs san+eng --nas-prefix "//NAS/eGangotri"
+```
+
+## How extraction works
+
+1. **Scoped scan** (`text_sources.py`): opens each PDF, reads the embedded text
+   of the first 5 and last 2 pages, measures rendered ink to detect blank
+   pages reliably, and OCRs only pages whose *effective* text (minus repeated
+   watermark/stamp lines printed on many pages) is too thin. Tesseract TSV
+   output preserves line layout and yields a per-page word confidence.
+2. **Filename parsing** (`filename_parser.py`): recovers BookID/title/author
+   hints from `ID%Title%Author`, `ID - Title - Author`, `ID_Title`, `ID Title`
+   shapes, with `%20`-style URL decoding.
+3. **Field extraction** (`fields.py`):
+   - Catalog slips: `Title - X`, `Author - Y`, `Language - Z`, `Pages - N`,
+     `Publication Year - Y`, `Barcode : N`.
+   - Title pages: `BY <AUTHOR>` (inline or next line), the
+     `<TITLE> / OF / <AUTHOR>` layout (standalone `OF` line or inline
+     `<title> of <author>`), and `OR <alternative title>`.
+   - **Role lines are never authors**: `EDITED BY`, `TRANSLATED BY`,
+     `COMMENTATOR`, prefaces, etc. are recorded in Remarks (fuzzy-matched, so
+     OCR garble like `MDITED BY` still counts). A found editor/translator is
+     never written into `Name of the Author`.
+   - **Noise filters for author candidates**: `THE EDITOR`, `His Highness`,
+     `Folios 2`, place fragments (`Bengal`, `Madras for`), credential lines
+     (`Professor of Sanskrit`, `Assistant Librarian`), imprint fragments
+     (`Gopal Mandir, Benares`), prose sentences, shelf-marks, barcodes,
+     postal stamps, and garbled OCR (invalid Devanagari conjunct sequences,
+     junk characters) are all rejected.
+   - **Notice pages are skipped**: Google Books / HathiTrust / DLI boilerplate
+     and library return-slip pages contribute nothing to title or author.
+   - Years: CE years 1400-2035, plus Samvat (`-57`) and Shaka (`+78`) conversion.
+   - Script and language: Unicode-range detection (Devanagari, Bengali,
+     Gujarati, Kannada, Tamil, Telugu, Malayalam, Oriya, Arabic, Latin) with
+     marker-word scoring to separate Sanskrit / Hindi / Marathi, and diacritic
+     detection for transliterated Sanskrit.
+   - Source/digitizer detection: eGangotri, Dharmartha Trust J&K, Digital
+     Library of India, Internet Archive, Google Books, Shri Raghunatha Temple
+     MSS Library; state inferred from imprint cities.
+4. **Quality routing** (`pipeline.py`): every row gets a confidence score.
+   Missing title/author, unreadable files, low OCR confidence, or poor
+   readability send the row to **Needs Review** with a reason and a missing-
+   fields list. Readability (Good/Partial/Poor) is computed from
+   word-count-weighted OCR confidence.
+
+## Excel output
+
+- **Book Metadata**: one row per PDF with all target columns — Name, Sr. no.,
+  Website Link, BookID, Name of the Book, Publisher, Number of Pages, Name of
+  the Author, Year of Publishing, Language, Format, Book/ Manuscript Digitized
+  By, Source of the data, Script, Subject, State, Readablity, Downloaded,
+  Blank Pages, File Type, Final Data Extraction, Q&A Formation, Training
+  Status, Remarks, Date, NAS link. Frozen header, autofilter.
+- **Needs Review**: the flagged subset plus `Reason for Review`,
+  `Missing Fields` and `Confidence` columns, highlighted for quick triage.
+
+## Repository layout
+
+```
+extract_metadata.py            CLI entry point
+metadata_extractor/
+  text_sources.py              scoped scanning, OCR, blank detection
+  filename_parser.py           filename -> BookID / title / author hints
+  fields.py                    title/author heuristics and noise filters
+  pipeline.py                  per-file orchestration, row building
+  excel_export.py              Excel workbook writer
+sample_pdfs/                   six sample PDFs used for testing
+book_metadata.xlsx             output produced from the sample PDFs
+```
+
+## Notes
+
+- OCR runs only where needed (at most 7 pages per PDF), keeping runs fast even
+  for large collections.
+- `Subject` is left blank unless a trusted source provides it; OCR-garbled
+  subject text is deliberately not propagated.
+- Workflow columns (`Q&A Formation`, `Training Status`, `Website Link`,
+  `NAS link`) are pre-filled where possible (`Pending` / path mapping) and left
+  for the team otherwise.

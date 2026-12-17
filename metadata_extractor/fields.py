@@ -53,7 +53,7 @@ PLACE_WORDS = {
     "bengal", "madras", "bombay", "calcutta", "calculta", "calcatta", "london",
     "delhi", "poona", "pune", "benares", "varanasi", "india", "jammu", "kashmir",
     "mysore", "madras for", "for", "london for", "trichinopoly", "tanjore",
-    "srinagar", "lahore", "allhabad", "allahabad", "lucknow", "patna",
+    "srinagar", "lahore", "allhabad", "allahabad", "lucknow", "patna", "baroda",
 }
 HONORIFIC_RE = re.compile(
     r"\b(His|Her)\s+Highness\b|\bH\.?\s*H\.?\b|\bMaharaja\b|\bRaja\b|\bSri\b|"
@@ -88,7 +88,7 @@ DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
 # Invalid Devanagari: virama directly followed by a vowel sign (broken conjuncts
 # typical of noisy Sanskrit OCR such as 'क्ृत').
 DEVANAGARI_GARBLED_RE = re.compile(r"्[\u093E-\u094A\u094C\u0943\u0949\u0902\u0903]")
-JUNK_CHARS_RE = re.compile(r"['\"`|~^_@#*]")
+JUNK_CHARS_RE = re.compile(r"['\"`|~^_@#*{}\[\]<>]")
 
 
 def garble_score(text: str) -> float:
@@ -115,7 +115,7 @@ SANSKRIT_MARKERS = {
 }
 
 SLIP_LINE_RE = re.compile(
-    r"^\s*(Title|Author|Language|Pages|Publication\s+Year|Barcode)\s*[-–:]\s*(.*?)\s*$",
+    r"^\s*(Title|Author|Subject|Language|Pages|Publication\s+Year|Barcode)\s*[-–:]\s*(.*?)\s*$",
     re.IGNORECASE,
 )
 
@@ -195,6 +195,10 @@ def is_plausible_author(text: str) -> bool:
     if stripped.lower() in PLACE_WORDS:
         return False
     if CREDENTIAL_RE.search(stripped):
+        return False
+    if re.search(r"[:()\[\]{}]", stripped):
+        return False
+    if re.search(r"\bby\b", stripped, re.IGNORECASE):
         return False
     if garble_score(t) > 0.04:
         return False

@@ -2,6 +2,7 @@
 
 import datetime
 import os
+import re
 
 from . import fields, filename_parser, text_sources
 
@@ -13,11 +14,6 @@ COLUMNS = [
     "Final Data Extraction", "Q&A Formation", "Training Status", "Remarks",
     "Date", "NAS link",
 ]
-
-
-def _title_case_fix(title: str) -> str:
-    t = fields.normalize_title(title)
-    return t
 
 
 def build_row(path: str, sr_no: int, langs: str, dpi: int, nas_prefix: str = "") -> dict:
@@ -54,11 +50,11 @@ def build_row(path: str, sr_no: int, langs: str, dpi: int, nas_prefix: str = "")
         p["ocr_text"] and not p["text"] for p in doc.pages) else "PDF"
 
     # ---------------------------------------------------------------- title
-    title = _title_case_fix(fname["title"])
-    title_source = "filename"
-    if slip.get("title"):
-        title = fields.normalize_title(slip["title"])
-        title_source = "slip"
+    # BookID and title are taken from the filename and never overwritten by
+    # text found inside the PDF.
+    title = fields.normalize_title(fname["title"])
+    in_book_title = ""
+    title_source = "filename" if title else ""
 
     page_results = []
     for p in doc.pages:
@@ -85,28 +81,33 @@ def build_row(path: str, sr_no: int, langs: str, dpi: int, nas_prefix: str = "")
             score += 40
         if score > page_title_score:
             page_title, page_title_score = cand, score
-    if not slip.get("title") and page_title and (not title or title_source == "filename"):
-        if len(page_title) >= 4:
+
+    if not title:
+        if slip.get("title"):
+            title = fields.normalize_title(slip["title"])
+            title_source = "slip"
+        elif page_title and len(page_title) >= 4:
             title = page_title
             title_source = "title page"
+    elif page_title and fields._clean_line(page_title).lower() != fields._clean_line(title).lower():
+        remarks.append(f"Title in book: {page_title}")
 
     # --------------------------------------------------------------- author
-    author, author_conf = "", 0
-    for res in page_results:
-        cand = fields._clean_line(res["author"]).strip(" .,")
-        if cand and fields.is_plausible_author(cand):
-            c = fields.author_confidence(cand)
-            if c > author_conf:
-                author, author_conf = cand, c
-    if fname["author"] and not author:
-        if fields.is_plausible_author(fname["author"]):
-            author = fields._clean_line(fname["author"]).strip(" .,")
-            author_conf = max(author_conf, 45)
-    if slip.get("author") and not author:
+    # Priority: filename author (trusted) -> catalog slip -> inside the PDF.
+    # A missing author is left blank, never fabricated and never flagged.
+    author = fields._clean_line(fname["author"]).strip(" .,") if fname["author"] else ""
+    author_conf = 90 if author else 0
+    if not author and slip.get("author"):
         cand = fields._clean_line(slip["author"]).strip(" .,")
         if fields.is_plausible_author(cand):
-            author = cand
-            author_conf = max(author_conf, 55)
+            author, author_conf = cand, 70
+    if not author:
+        for res in page_results:
+            cand = fields._clean_line(res["author"]).strip(" .,")
+            if cand and fields.is_plausible_author(cand):
+                c = fields.author_confidence(cand)
+                if c > author_conf:
+                    author, author_conf = cand, c
     for res in page_results:
         if res["editor"]:
             remarks.append(f"Editor: {res['editor']}")
@@ -138,6 +139,10 @@ def build_row(path: str, sr_no: int, langs: str, dpi: int, nas_prefix: str = "")
     row["Year of Publishing"] = year
     row["Language"] = language
     row["Script"] = script
+    row["Subject"] = fields.normalize_title(slip["subject"]) if slip.get("subject") else ""
+    url_match = re.search(r"https?://\S*(?:archive\.org|dli)\S*", text, re.IGNORECASE)
+    if url_match:
+        row["Website Link"] = url_match.group(0).rstrip(".,;)")
     row["Book/ Manuscript Digitized By"] = source if source in (
         "eGangotri", "Dharmartha Trust J&K") else ""
     row["Source of the data"] = source
@@ -169,10 +174,6 @@ def build_row(path: str, sr_no: int, langs: str, dpi: int, nas_prefix: str = "")
     if not title:
         missing.append("Name of the Book")
         review.append("title not found")
-    if not author:
-        missing.append("Name of the Author")
-        review.append("author not found (editor/translators excluded by design)"
-                      if remarks else "author not found")
     if not year:
         missing.append("Year of Publishing")
     if not language:
@@ -182,14 +183,14 @@ def build_row(path: str, sr_no: int, langs: str, dpi: int, nas_prefix: str = "")
     if doc.encrypted:
         review.append("opened with empty password")
 
-    row["Final Data Extraction"] = "Done" if title and author else "Partial"
+    row["Final Data Extraction"] = "Done" if title else "Partial"
     row["Remarks"] = "; ".join(remarks)
 
     confidence = 100
     if not title:
         confidence -= 30
     if not author:
-        confidence -= 30
+        confidence -= 10
     if not year:
         confidence -= 10
     if not language:

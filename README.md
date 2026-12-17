@@ -49,15 +49,22 @@ python extract_metadata.py /data/eGangotri/sanskrit -o metadata.xlsx --langs san
    pages reliably, and OCRs only pages whose *effective* text (minus repeated
    watermark/stamp lines printed on many pages) is too thin. Tesseract TSV
    output preserves line layout and yields a per-page word confidence.
-2. **Filename parsing** (`filename_parser.py`): recovers BookID/title/author
-   hints from `ID%Title%Author`, `ID - Title - Author`, `ID_Title`, `ID Title`
-   shapes, with `%20`-style URL decoding.
+2. **Filename parsing** (`filename_parser.py`): every file starts with a
+   numeric BookID followed by the book name; some files also carry the author
+   after it, separated by `%` (`ID%Title%Author`) or a hyphen with an adjacent
+   space (`ID Title - Author`, `ID Title- Author`, `ID Title -Author`).
+   **BookID and title from the filename are authoritative and are never
+   overwritten by text found inside the PDF** (any differing in-book title is
+   recorded in Remarks instead).
 3. **Field extraction** (`fields.py`):
-   - Catalog slips: `Title - X`, `Author - Y`, `Language - Z`, `Pages - N`,
-     `Publication Year - Y`, `Barcode : N`.
-   - Title pages: `BY <AUTHOR>` (inline or next line), the
-     `<TITLE> / OF / <AUTHOR>` layout (standalone `OF` line or inline
-     `<title> of <author>`), and `OR <alternative title>`.
+   - Author precedence: **filename author (trusted) -> catalog slip ->
+     inside the PDF**. Inside the PDF the author is looked for in the layouts
+     `<TITLE> / OF / <AUTHOR>` (standalone `OF` line or inline
+     `<title> of <author>`), `BY <AUTHOR>` (inline or next line) and
+     `OR <alternative title>`. **If no author is found anywhere, the field is
+     left blank** — never fabricated, never flagged as an error.
+   - Catalog slips: `Title - X`, `Author - Y`, `Subject - Z`, `Language - L`,
+     `Pages - N`, `Publication Year - Y`, `Barcode : N`.
    - **Role lines are never authors**: `EDITED BY`, `TRANSLATED BY`,
      `COMMENTATOR`, prefaces, etc. are recorded in Remarks (fuzzy-matched, so
      OCR garble like `MDITED BY` still counts). A found editor/translator is

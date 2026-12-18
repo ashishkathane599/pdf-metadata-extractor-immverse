@@ -141,6 +141,12 @@ CITY_TO_STATE = {
     "allahabad": "Uttar Pradesh", "lucknow": "Uttar Pradesh", "lahore": "Punjab",
     "jammu": "Jammu & Kashmir", "srinagar": "Jammu & Kashmir", "mysore": "Karnataka",
     "trichinopoly": "Tamil Nadu", "tanjore": "Tamil Nadu", "patna": "Bihar",
+    "baroda": "Gujarat", "adyar": "Tamil Nadu", "trivandrum": "Kerala",
+    "anchal": "Kerala", "hyderabad": "Telangana", "nagpur": "Maharashtra",
+    "gwalior": "Madhya Pradesh", "jaipur": "Rajasthan", "udipur": "Rajasthan",
+    "udaipur": "Rajasthan", "bhuvaneswar": "Odisha", "cuttack": "Odisha",
+    "gaya": "Bihar", "pondicherry": "Puducherry", "annamalainagar": "Tamil Nadu",
+    "hattiangadi": "Karnataka", "dharwar": "Karnataka", "ankola": "Karnataka",
 }
 
 
@@ -452,12 +458,19 @@ def extract_title_author_from_page(page_text: str) -> dict:
             i += 1
             continue
 
-        inline_of = re.match(r"^(.{3,80}?)\s+\bof\b\s+(.{2,60})$", line)
-        if inline_of and not ROLE_RE.search(line):
-            left, right = inline_of.group(1).strip(" .,"), inline_of.group(2).strip(" .,")
-            if is_plausible_author(right) and not _is_sentence_like(right):
+        # Inline '<TITLE> of <AUTHOR>' / '<TITLE> BY <AUTHOR>' inside scanned
+        # books (either case; the title part stays in the filename rule).
+        inline_of = re.match(r"^(.{3,80}?)\s+\b(?:of|OF|Of)\b\s+(.{2,60})$", line)
+        inline_by = re.match(r"^(.{3,80}?)\s+\b(?:by|BY|By)\b\s+(.{2,60})$", line)
+        inline = inline_of or inline_by
+        if (inline and not ROLE_RE.search(line)
+                and not _is_imprint(inline.group(1))
+                and _looks_like_title(inline.group(1))
+                and not _is_sentence_like(inline.group(2))):
+            left, right = inline.group(1).strip(" .,"), inline.group(2).strip(" .,")
+            if is_plausible_author(right):
                 if not result["author"]:
-                    result["author"] = right
+                    result["author"] = _clean_author_name(right)
                     author_idx = i
                 if not result["title"] and _looks_like_title(left):
                     result["title"] = left
@@ -516,25 +529,68 @@ def normalize_title(text: str) -> str:
 
 CITY_FIXES = {
     "CALCUITA": "CALCUTTA", "Calcuita": "Calcutta", "calcuita": "calcutta",
-    "CALCULTA": "CALCUTTA", "BOMBAY": "BOMBAY", "MDRAS": "MADRAS",
+    "CALCULTA": "CALCUTTA", "MDRAS": "MADRAS",
 }
 
+_PUBLISHER_PATTERNS = [
+    # Capitalised series / press lines
+    r"(?:^|\n)\s*([A-Z][A-Z''&\.\- ]{2,50}(?:SERIES|PRESS))\s*(?:\n|$)",
+    r"\b([A-Z][\w''&\.\-]{2,30}(?:\s+[A-Z][\w''&\.\-]{1,20})*\s+(?:UNIVERSITY\s+)?PRESS)\b",
+    r"\bMESSRS\.?\s+([A-Z][\w''&\.\- ]{2,50})",
+    r"[Pp]rinted\s+by\s+[^,\n]+,\s+at\s+(?:the\s+)?([A-Z][\w''&\.\' ]{2,50}?\s*Press)",
+    # Institutional publishers stated in prose, often across line breaks
+    # ('ander'/'undel' = OCR noise for 'under')
+    r"[Pp]ublished\s+(?:under|ander|undel)\s+the\s+[Aa]uthority\s+of\s+(?:the\s+)?([A-Z][\w''&\.\- ]{2,50}?)[,.;\n]",
+    r"[Pp]ublished\s+on\s+behalf\s+of\s+(?:the\s+)?([A-Z][\w''&\.\- ]{2,50}?)[,.;\n]",
+    r"[Pp]ublished\s+for\s+(?:the\s+)?([A-Z][\w''&\.\- ]{2,50}?)[,.;\n]",
+    r"\b[Pp]ublished\s+by\s+([A-Z][\w''&\.\- ]{2,50})",
+]
 
-def extract_publisher(lines_text: str) -> str:
-    for line in lines_text.splitlines():
+_PUBLISHER_REJECT_RE = re.compile(
+    r"\b(?:His|Her)\s+Highness\b|\bMaharaja\b|\bGovernment\b", re.IGNORECASE
+)
+
+
+def _valid_publisher(val: str) -> bool:
+    if len(val) < 4 or _is_sentence_like(val):
+        return False
+    if _PUBLISHER_REJECT_RE.search(val):
+        return False
+    return True
+
+_TRAILING_STOP = re.compile(
+    r"\s+(?:and|for|of|the|at|in|on|by|under)\s*$", re.IGNORECASE
+)
+
+
+def _clean_publisher(val: str) -> str:
+    val = re.sub(r"\s+", " ", val).strip(" .,;:-|")
+    while True:
+        trimmed = _TRAILING_STOP.sub("", val).strip()
+        if trimmed == val or not trimmed:
+            break
+        val = trimmed
+    return val
+
+
+def extract_publisher(text: str) -> str:
+    collapsed = re.sub(r"[ \t]+", " ", text)
+    for pattern in _PUBLISHER_PATTERNS:
+        m = re.search(pattern, collapsed)
+        if m:
+            val = _clean_publisher(m.group(1))
+            if _valid_publisher(val):
+                for bad, good in CITY_FIXES.items():
+                    val = re.sub(rf"\b{bad}\b", good, val)
+                return val
+    for line in text.splitlines():
         line = _clean_line(line)
         if not line or _is_sentence_like(line):
             continue
-        for bad, good in CITY_FIXES.items():
-            line = re.sub(rf"\b{bad}\b", good, line)
         if re.search(r"\bMESSRS\b", line, re.IGNORECASE):
             return re.sub(r"^.*?\bMESSRS\.?\s*", "", line, flags=re.IGNORECASE).strip(" .,") or line
         if re.search(r"\b[A-Z]+\s+(UNIVERSITY\s+)?PRESS\b", line):
             return line.strip(" .,")
-        if re.search(r"\b(PUBLISHED|PRINTED)\s+BY\b", line, re.IGNORECASE):
-            val = re.sub(r"^.*?\b(?:PUBLISHED|PRINTED)\s+BY\s*", "", line, flags=re.IGNORECASE)
-            if val and is_plausible_author(val):
-                return val
     return ""
 
 

@@ -115,25 +115,51 @@ def build_row(path: str, sr_no: int, langs: str, dpi: int, nas_prefix: str = "")
                 if c > author_conf:
                     author, author_conf = cand, c
 
-    # Adaptive retry: no author anywhere -> re-OCR the first pages at 300 dpi
-    # with a relaxed gate; scans with small or degraded title fonts often
-    # surface the author only on the second pass.
-    if not author and doc.n_pages and not doc.error:
+    # ---------------------------------------------------------------- rest
+    publisher = fields.extract_publisher(text)
+    year, year_note = fields.extract_year(text)
+    signal_text = text_sources.content_text(doc)
+    script, language = fields.detect_script_and_language(signal_text, slip.get("language", ""))
+
+    # Adaptive re-pass: when key fields are still missing, re-OCR the first
+    # pages at 300 dpi with a relaxed gate and merge the result — small or
+    # degraded fonts often surface the data only on this pass.
+    retry_pages = []
+    if (not author or not language or not publisher or not year) and doc.n_pages and not doc.error:
         for page_number in range(min(5, doc.n_pages)):
             retry_text, retry_conf, _ = text_sources.ocr_page_at(
                 path, page_number, dpi=max(dpi, 300), langs=langs)
-            if not retry_text or text_sources.is_notice_page(retry_text):
-                continue
-            gate = 60 if fields.DEVANAGARI_RE.search(retry_text) else 50
-            if retry_conf < gate:
-                continue
-            res = fields.extract_title_author_from_page(retry_text)
-            cand = fields._clean_line(res["author"]).strip(" .,")
-            if cand and fields.is_plausible_author(cand):
-                author = cand
-                author_conf = max(author_conf, fields.author_confidence(cand) - 10)
-                remarks.append("author recovered via 300-dpi OCR re-pass")
-                break
+            if retry_text:
+                retry_pages.append((retry_text, retry_conf))
+        merged = text + "\n" + "\n".join(
+            t for t, _ in retry_pages if not text_sources.is_notice_page(t))
+        publisher = publisher or fields.extract_publisher(merged)
+        if not year:
+            year, year_note2 = fields.extract_year(merged)
+            year_note = year_note or year_note2
+        if not language:
+            for retry_text, _ in retry_pages:
+                if text_sources.is_notice_page(retry_text) or len(retry_text) < 40:
+                    continue
+                r_script, r_language = fields.detect_script_and_language(retry_text)
+                if r_language:
+                    script, language = r_script, r_language
+                    break
+        if not author:
+            for retry_text, retry_conf in retry_pages:
+                if text_sources.is_notice_page(retry_text):
+                    continue
+                gate = 60 if fields.DEVANAGARI_RE.search(retry_text) else 50
+                if retry_conf < gate:
+                    continue
+                res = fields.extract_title_author_from_page(retry_text)
+                cand = fields._clean_line(res["author"]).strip(" .,")
+                if cand and fields.is_plausible_author(cand):
+                    author = cand
+                    author_conf = max(author_conf, fields.author_confidence(cand) - 10)
+                    remarks.append("author recovered via 300-dpi OCR re-pass")
+                    break
+
     for res in page_results:
         if res["editor"]:
             remarks.append(f"Editor: {res['editor']}")
@@ -142,13 +168,20 @@ def build_row(path: str, sr_no: int, langs: str, dpi: int, nas_prefix: str = "")
         if res["alt_title"]:
             remarks.append(f"Alt title: {res['alt_title']}")
 
-    # ---------------------------------------------------------------- rest
-    publisher = fields.extract_publisher(text)
-    year, year_note = fields.extract_year(text)
-    signal_text = text_sources.content_text(doc)
-    script, language = fields.detect_script_and_language(signal_text, slip.get("language", ""))
+    # Language/Script/State are never left blank; when nothing readable was
+    # extracted they are marked Unknown instead of empty cells.
+    if not language:
+        language = "Unknown"
+    if not script:
+        script = "Unknown"
     source = fields.detect_source(text)
-    state = fields.detect_state(text)
+    state = (fields.detect_state(text) or fields.detect_state(publisher))
+    if not state and source in ("eGangotri", "Dharmartha Trust J&K"):
+        state = "Jammu & Kashmir"
+    if not state:
+        state = "Unknown"
+    if text_sources.langs_warning():
+        remarks.append(text_sources.langs_warning())
     blanks = text_sources.blank_count(doc)
     scanned = len(doc.pages)
     weighted = [(p["ocr_conf"], p.get("ocr_words", 0)) for p in doc.pages

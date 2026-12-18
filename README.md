@@ -61,9 +61,10 @@ python extract_metadata.py /data/eGangotri/sanskrit -o metadata.xlsx --langs san
      inside the PDF**. Inside the PDF the author is looked for in these
      layouts:
      - `<TITLE> / OF / <AUTHOR>` (standalone `OF` line — OCR variants like
-       `oF`/`0F` included — or inline `<title> of <author>`)
+       `oF`/`0F` included — or inline, either case: `<TITLE> OF <AUTHOR>`)
      - `<AUTHOR>'S / <TITLE>` (possessive style, standalone or inline)
-     - `BY <AUTHOR>` (inline or next line), `OR <alternative title>`
+     - `<TITLE> BY <AUTHOR>` (inline or `BY` on the next line),
+       `OR <alternative title>`
      A missing author triggers an **adaptive re-pass at 300 dpi** over the
      first pages (low-confidence scans often reveal the author only then).
      **If no author is found anywhere, the field is left blank** — never
@@ -89,10 +90,24 @@ python extract_metadata.py /data/eGangotri/sanskrit -o metadata.xlsx --langs san
    - **Notice pages are skipped**: Google Books / HathiTrust / DLI boilerplate
      and library return-slip pages contribute nothing to title or author.
    - Years: CE years 1400-2035, plus Samvat (`-57`) and Shaka (`+78`) conversion.
+   - Publisher: imprint lines and prose forms — `… UNIVERSITY PRESS`,
+     `MESSRS …`, series lines (`… ORIENTAL SERIES`, `… SANSKRIT SERIES`),
+     `printed by … at … Press`, and multi-line `Published under the Authority
+     of / on behalf of …` (with OCR-noise tolerance such as `ander` for
+     `under`). Royal/government phrases (`His Highness`, `Maharaja`,
+     `Government`) are rejected as publishers, never skipped silently.
    - Script and language: Unicode-range detection (Devanagari, Bengali,
      Gujarati, Kannada, Tamil, Telugu, Malayalam, Oriya, Arabic, Latin) with
      marker-word scoring to separate Sanskrit / Hindi / Marathi, and diacritic
      detection for transliterated Sanskrit.
+   - **Language, Script and State are never left blank**: they are detected
+     from the scoped text, re-detected on the 300-dpi re-pass when the first
+     pass was too poor, and `Unknown` is written only when a PDF has no
+     readable text at all. State falls back: city in text -> publisher city ->
+     digitizer source (eGangotri / Dharmartha -> Jammu & Kashmir) -> `Unknown`.
+   - **Missing tesseract language packs no longer fail silently**: the system
+     checks installed languages, falls back to what is available and records
+     the warning in Remarks.
    - Source/digitizer detection: eGangotri, Dharmartha Trust J&K, Digital
      Library of India, Internet Archive, Google Books, Shri Raghunatha Temple
      MSS Library; state inferred from imprint cities.

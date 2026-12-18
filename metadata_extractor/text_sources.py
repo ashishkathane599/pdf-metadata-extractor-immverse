@@ -8,6 +8,7 @@ For every page in scope we collect:
 """
 
 import io
+import re
 import subprocess
 
 import pymupdf
@@ -16,6 +17,47 @@ OCR_LANGS = "san+eng"
 OCR_DPI = 200
 BLANK_INK_RATIO = 0.002
 MIN_TEXT_CHARS = 40
+
+_LANGS_WARNING = ""
+
+
+def resolve_langs(requested: str) -> str:
+    """Intersect requested tesseract languages with the installed ones.
+
+    A missing language pack makes every tesseract call fail silently and
+    empties all OCR-derived fields; falling back to what is installed keeps
+    the pipeline alive (with a warning surfaced in the Excel Remarks).
+    """
+    global _LANGS_WARNING
+    try:
+        out = subprocess.run(
+            ["tesseract", "--list-langs"], capture_output=True, timeout=30
+        ).stdout.decode("utf-8", "replace")
+        installed = {line.strip() for line in out.splitlines() if line.strip()}
+        installed.discard("langs")
+        installed.discard("osd")
+    except Exception:
+        _LANGS_WARNING = "tesseract not available; OCR disabled"
+        return ""
+    wanted = [part for part in re.split(r"[+,\s]+", requested) if part]
+    usable = [lang for lang in wanted if lang in installed]
+    if not usable:
+        usable = ["eng"] if "eng" in installed else sorted(installed)[:1]
+        _LANGS_WARNING = (
+            f"requested OCR languages {requested} not installed; "
+            f"falling back to '{usable[0] if usable else 'none'}' "
+            f"(install tesseract-ocr-san / -hin / -mar for Devanagari)"
+        )
+    elif len(usable) < len(wanted):
+        _LANGS_WARNING = (
+            f"OCR languages {[w for w in wanted if w not in usable]} not "
+            f"installed; using '{'+'.join(usable)}'"
+        )
+    return "+".join(usable)
+
+
+def langs_warning() -> str:
+    return _LANGS_WARNING
 
 
 def _ocr_tsv(png_bytes: bytes, langs: str) -> tuple[str, float]:
@@ -96,6 +138,7 @@ def scope_indexes(n_pages: int) -> list[int]:
 
 def scan_pdf(path: str, langs: str = OCR_LANGS, dpi: int = OCR_DPI) -> ScopedDoc:
     doc_info = ScopedDoc()
+    langs = resolve_langs(langs)
     try:
         doc = pymupdf.open(path)
     except Exception as exc:
@@ -175,7 +218,7 @@ def ocr_page_at(path: str, page_number: int, dpi: int = 300, langs: str = OCR_LA
         if doc.needs_pass and not doc.authenticate(""):
             return "", 0.0, 0
         pix = doc[page_number].get_pixmap(dpi=dpi)
-        text, conf, n_words = _ocr_tsv(pix.tobytes("png"), langs)
+        text, conf, n_words = _ocr_tsv(pix.tobytes("png"), resolve_langs(langs))
         return text.strip(), conf, n_words
     except Exception:
         return "", 0.0, 0

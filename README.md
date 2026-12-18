@@ -58,14 +58,21 @@ python extract_metadata.py /data/eGangotri/sanskrit -o metadata.xlsx --langs san
    of the first 5 and last 2 pages, measures rendered ink to detect blank
    pages reliably, and OCRs only pages whose *effective* text (minus repeated
    watermark/stamp lines printed on many pages) is too thin. Tesseract TSV
+   line grouping preserves title-page layout. When the first scoped pages are
+   all blank, the head extends forward (up to 5 extra pages) until readable
+   content appears, so books that open with 2-3 blank/notice pages never lose
+   their real title page.
    output preserves line layout and yields a per-page word confidence.
 2. **Filename parsing** (`filename_parser.py`): every file starts with a
    numeric BookID followed by the book name; some files also carry the author
    after it, separated by `%` (`ID%Title%Author`) or a hyphen with an adjacent
    space (`ID Title - Author`, `ID Title- Author`, `ID Title -Author`).
    **BookID and title from the filename are authoritative and are never
-   overwritten by text found inside the PDF** (any differing in-book title is
-   recorded in Remarks instead).
+   overwritten by text found inside the PDF.** The one exception: when the
+   in-book title is a validated, strictly longer extension of the filename
+   title (same beginning, extra words at the end), the fuller form is used and
+   `Remarks` records `Title completed from book: …`. Any other differing
+   in-book title is recorded in Remarks instead.
 3. **Field extraction** (`fields.py`):
    - Author precedence: **filename author (trusted) -> catalog slip ->
      inside the PDF**. Inside the PDF the author is looked for in these
@@ -75,8 +82,12 @@ python extract_metadata.py /data/eGangotri/sanskrit -o metadata.xlsx --langs san
      - `<AUTHOR>'S / <TITLE>` (possessive style, standalone or inline)
      - `<TITLE> BY <AUTHOR>` (inline or `BY` on the next line),
        `OR <alternative title>`
+     - Devanagari author markers on title pages: `<नाम>कृत`,
+       `<नाम>विरचित`, `<नाम>प्रणीत` (e.g. `श्रीविज्ञानेश्वरकृतमिताक्षरा`)
      A missing author triggers an **adaptive re-pass at 300 dpi** over the
-     first pages (low-confidence scans often reveal the author only then).
+     first pages, then over **pages 6-10** (books whose title page sits behind
+     2-3 leading blank/notice pages), (low-confidence scans often reveal the
+     author only then).
      That re-pass uses **OpenCV image cleanup** (denoise, adaptive
      binarisation, deskew) when `opencv-python-headless` is installed, keeping
      whichever OCR result — raw or cleaned — scores better.
@@ -98,17 +109,27 @@ python extract_metadata.py /data/eGangotri/sanskrit -o metadata.xlsx --langs san
      `Folios 2`, place fragments (`Bengal`, `Madras for`), credential lines
      (`Professor of Sanskrit`, `Assistant Librarian`), imprint fragments
      (`Gopal Mandir, Benares`), prose sentences, shelf-marks, barcodes,
-     postal stamps, and garbled OCR (invalid Devanagari conjunct sequences,
-     junk characters) are all rejected.
+     catalog category labels (`Tantra Literature`, `… Collection`,
+     `… MSS Library`), descriptive tails (`…, a descendant of the author`),
+     `MSS …` catalog prefixes, and garbled OCR (invalid Devanagari conjunct
+     sequences, junk characters) are all rejected. Descriptive author values
+     are repaired where safe: `X is an epitome of Y` -> `X`;
+     `X, connected with Y` -> `Y`.
    - **Notice pages are skipped**: Google Books / HathiTrust / DLI boilerplate
      and library return-slip pages contribute nothing to title or author.
-   - Years: CE years 1400-2035, plus Samvat (`-57`) and Shaka (`+78`) conversion.
+   - Years: CE years 1400-2035, plus Samvat (`-57`) and Shaka (`+78`) conversion,
+     including Devanagari numerals (`संवत् १९६१` -> 1904) with OCR-noise
+     tolerance.
    - Publisher: imprint lines and prose forms — `… UNIVERSITY PRESS`,
      `MESSRS …`, series lines (`… ORIENTAL SERIES`, `… SANSKRIT SERIES`),
-     `printed by … at … Press`, and multi-line `Published under the Authority
+     `printed by … at … Press`, `Printed at the "X" Steam Press`,
+     `at the X Press`, multi-line `Published under the Authority
      of / on behalf of …` (with OCR-noise tolerance such as `ander` for
-     `under`). Royal/government phrases (`His Highness`, `Maharaja`,
-     `Government`) are rejected as publishers, never skipped silently.
+     `under`), **Devanagari imprints** (`… यन्त्रालये … प्रकाशिता`,
+     `मुद्रित`, `पता:- खेमराज श्रीकृष्णदास`), and catalog-slip headers
+     (`Shri Raghunatha Temple MSS. Library, JAMMU`). Royal/government phrases
+     (`His Highness`, `Maharaja`, `Government`) are rejected as publishers,
+     never skipped silently.
    - Script and language: Unicode-range detection (Devanagari, Bengali,
      Gujarati, Kannada, Tamil, Telugu, Malayalam, Oriya, Arabic, Latin) with
      marker-word scoring to separate Sanskrit / Hindi / Marathi, and diacritic
@@ -124,11 +145,26 @@ python extract_metadata.py /data/eGangotri/sanskrit -o metadata.xlsx --langs san
    - Source/digitizer detection: eGangotri, Dharmartha Trust J&K, Digital
      Library of India, Internet Archive, Google Books, Shri Raghunatha Temple
      MSS Library; state inferred from imprint cities.
-4. **Quality routing** (`pipeline.py`): every row gets a confidence score.
+7. **Quality routing** (`pipeline.py`): every row gets a confidence score.
    Missing title/author, unreadable files, low OCR confidence, or poor
    readability send the row to **Needs Review** with a reason and a missing-
    fields list. Readability (Good/Partial/Poor) is computed from
    word-count-weighted OCR confidence.
+
+4. **Field validation** (`validator.py`): every row is validated just before
+   export — author candidates are re-normalised and rejected if implausible,
+   equal to the title, or role text; publishers and years are sanity-checked;
+   Language/Script/State can never end up blank. Failures blank the cell and
+   record the reason in Remarks, so no messy or wrong data enters the sheet.
+5. **Blank Pages** (`text_sources.count_all_blank_pages`): counts blank pages
+   across the **whole document** (not just the scanned scope), reported as
+   `<blanks> of <total pages>`. Text-layer pages are checked cheaply; only
+   thin pages get a small 50-dpi render, so even 500+ page scanned books stay
+   fast.
+6. **Real-time progress** (`pipeline.process_folder`): the terminal prints
+   `[i/N] Processing <file> ...` before each PDF and
+   `[i/N] Done <file> (elapsed) | author: … | publisher: … | year: …`
+   (or `FAILED …`) immediately after it finishes.
 
 ## Excel output
 

@@ -97,6 +97,86 @@ def garble_score(text: str) -> float:
         return 0.0
     junk = len(JUNK_CHARS_RE.findall(text)) + len(DEVANAGARI_GARBLED_RE.findall(text))
     return junk / len(text)
+
+
+# Phrases that mark a value as commentary ABOUT a person, not the person:
+# 'Khunberia, a descendant of the author', 'X, connected with Y',
+# 'X is an epitome of Y'.  A descendant/descriptive tail must never be kept.
+OF_THE_AUTHOR_RE = re.compile(
+    r"\b(?:of the author|descendant|grandson|descendang|compiler|colophon)\b",
+    re.IGNORECASE,
+)
+CONNECTED_WITH_RE = re.compile(r"^(.*?)\s*,?\s*connected with\s+(.+)$", re.IGNORECASE)
+EPITOME_RE = re.compile(r"^(.*?)\s+is an epitome of\b", re.IGNORECASE)
+CATEGORY_SUFFIX_RE = re.compile(
+    r"\s*(?:Literature|Collection|Manuscripts|Catalogue|Catalog|Series|Miscellany|"
+    r"Periodicals|Translations)\s*$",
+    re.IGNORECASE,
+)
+CATALOG_PREFIX_RE = re.compile(r"^\s*MSS\b", re.IGNORECASE)
+
+# Devanagari participle patterns: '<name>कृत', '<name>विरचित' (composed by),
+# '<name>प्रणीत', '<name>रचित' — the standard Sanskrit/Hindi author markers
+# printed under or beside the title on Devanagari title pages.
+DEVANAGARI_AUTHOR_PARTICIPLES = ("कृत", "विरचित", "प्रणीत", "रचित", "लिखित")
+DEVANAGARI_AUTHOR_RE = re.compile(
+    r"([\u0900-\u097F]{3,30})(?:कृत|विरचित|प्रणीत|रचित|लिखित)(?:ा|े|ाम्)?(?![\u0900-\u097F])"
+)
+# Publisher markers inside Devanagari imprints: यन्त्रालय / यंत्रालय (press),
+# मुद्रालय, प्रेस, प्रकाशित (published), मुद्रित (printed), पता (address).
+DEVANAGARI_PUB_LINE_RE = re.compile(
+    r"(?:यन्त्रालय|यंत्रालय|यन्त्रालये|मुद्रालय|प्रेस|प्रकाशित|मुद्रित|प्रकाशक)"
+)
+DEVANAGARI_PATTA_RE = re.compile(r"^\s*पत्?त?ा?\s*[:\-\u2013]+\s*(.+)$")
+DEVANAGARI_GENITIVE_SUFFIX_RE = re.compile(
+    r"(?:श्रेष्ठिना|श्रेष्टिना|श्रेष्ठी|द्वारा|इत्यादि|साहित)\s*$"
+)
+
+
+def normalize_author_phrase(text: str) -> str:
+    """Clean one author candidate value.
+
+    'Kamandaka is an epitome of Kautilya' -> 'Kamandaka';
+    'Vetalapanchavimshati, connected with Bhartrihari' -> 'Bhartrihari';
+    'Khunberia, a descendant of the author, The' -> '' (descriptive noise);
+    'Tantra Literature' / 'Jangamwadi Math Collection' -> '' (category labels).
+    """
+    t = _clean_line(text).strip(" .,;:-")
+    if not t:
+        return ""
+    if OF_THE_AUTHOR_RE.search(t):
+        return ""
+    m = EPITOME_RE.match(t)
+    if m and is_plausible_author(m.group(1)):
+        return _clean_author_name(m.group(1))
+    m = CONNECTED_WITH_RE.match(t)
+    if m:
+        head, tail = m.group(1).strip(" .,"), m.group(2).strip(" .,")
+        # 'X, connected with Y': Y is the person, X the described work.
+        cand = tail if is_plausible_author(tail) else (head if is_plausible_author(head) else "")
+        return _clean_author_name(cand) if cand else ""
+    if CATEGORY_SUFFIX_RE.search(t) and not re.search(r"[ािीुूेैोौ]", t):
+        return ""
+    if CATALOG_PREFIX_RE.match(t):
+        return ""
+    return t
+
+
+def fuller_title(filename_title: str, inbook_title: str) -> str:
+    """Validation for task 2: pick the more complete form of a book title.
+
+    The in-book title wins only when it is a strict, longer extension of the
+    filename title after normalisation (same prefix, extra words at the end,
+    e.g. filename 'Kavya Prakasha' vs in-book 'KAVYA PRAKASHA OF MAMMATA').
+    Returns the title to use ('' means keep the filename title unchanged).
+    """
+    fn = re.sub(r"[^a-z0-9\u0900-\u097F]+", " ", (filename_title or "").lower()).strip()
+    ib = re.sub(r"[^a-z0-9\u0900-\u097F]+", " ", (inbook_title or "").lower()).strip()
+    if not fn or not ib or fn == ib:
+        return ""
+    if ib.startswith(fn) and len(ib) - len(fn) >= 4:
+        return inbook_title.strip()
+    return ""
 BENGALI_RE = re.compile(r"[\u0980-\u09FF]")
 GUJARATI_RE = re.compile(r"[\u0A80-\u0AFF]")
 KANNADA_RE = re.compile(r"[\u0C80-\u0CFF]")
@@ -213,6 +293,13 @@ def is_plausible_author(text: str) -> bool:
     if re.search(r"[:()\[\]{}]", stripped):
         return False
     if re.search(r"\bby\b", stripped, re.IGNORECASE):
+        return False
+    if OF_THE_AUTHOR_RE.search(t):
+        return False
+    if CATALOG_PREFIX_RE.match(t):
+        return False
+    if (CATEGORY_SUFFIX_RE.search(t) and not DEVANAGARI_RE.search(t)
+            and len(stripped.split()) <= 4):
         return False
     if garble_score(t) > 0.04:
         return False
@@ -458,6 +545,21 @@ def extract_title_author_from_page(page_text: str) -> dict:
             i += 1
             continue
 
+        # Devanagari author markers: '<name>कृत' / '<name>विरचित' / '<name>प्रणीत'
+        # printed with the title on Devanagari title pages (e.g.
+        # 'श्रीविज्ञानेश्वरकृतमिताक्षरा' -> Vijnaneshvara).
+        if DEVANAGARI_RE.search(line) and not result["author"]:
+            dam = DEVANAGARI_AUTHOR_RE.search(line)
+            if dam:
+                cand = dam.group(1).strip("।॥.,-— ")
+                cand = re.sub(r"^श्री", "", cand)
+                if (cand and not DEVANAGARI_GARBLED_RE.search(cand)
+                        and not _is_sentence_like(line) and garble_score(cand) < 0.04):
+                    result["author"] = cand
+                    author_idx = i
+                i += 1
+                continue
+
         # Inline '<TITLE> of <AUTHOR>' / '<TITLE> BY <AUTHOR>' inside scanned
         # books (either case; the title part stays in the filename rule).
         inline_of = re.match(r"^(.{3,80}?)\s+\b(?:of|OF|Of)\b\s+(.{2,60})$", line)
@@ -509,6 +611,8 @@ def extract_title_author_from_page(page_text: str) -> dict:
                     and not re.search(r"\b(?:AND|&|OF)\b", line, re.IGNORECASE)):
                 result["author"] = _clean_author_name(line)
                 break
+    if result["author"]:
+        result["author"] = normalize_author_phrase(result["author"])
     return result
 
 
@@ -547,9 +651,15 @@ CITY_FIXES = {
 _PUBLISHER_PATTERNS = [
     # Capitalised series / press lines
     r"(?:^|\n)\s*([A-Z][A-Z''&\.\- ]{2,50}(?:SERIES|PRESS))\s*(?:\n|$)",
-    r"\b([A-Z][\w''&\.\-]{2,30}(?:\s+[A-Z][\w''&\.\-]{1,20})*\s+(?:UNIVERSITY\s+)?PRESS)\b",
     r"\bMESSRS\.?\s+([A-Z][\w''&\.\- ]{2,50})",
     r"[Pp]rinted\s+by\s+[^,\n]+,\s+at\s+(?:the\s+)?([A-Z][\w''&\.\' ]{2,50}?\s*Press)",
+    # 'Printed at the "Shri Venkateshwar" Steam Press, Bombay'
+    r'[Pp]rinted at the ["\u201c\u2018\']?([A-Z][\w\'\u2019&\.\- ]{2,50}?)'
+    r'["\u201d\u2019]?\s+(?:Steam\s+)?[Pp]r[oe]ss\b',
+    # '... by X at the Vidya Vilas Press, Benares' (comma optional after 'by X')
+    r"\bat\s+the\s+([A-Z][\w''&\.\- ]{2,40}?\s+[Pp]r[oe]ss)\b",
+    # Capitalised series / press names anywhere (after explicit 'printed at' forms)
+    r"\b([A-Z][\w''&\.\-]{2,30}(?:\s+[A-Z][\w''&\.\-]{1,20})*\s+(?:UNIVERSITY\s+)?[Pp]ress)\b",
     # Institutional publishers stated in prose, often across line breaks
     # ('ander'/'undel' = OCR noise for 'under')
     r"[Pp]ublished\s+(?:under|ander|undel)\s+the\s+[Aa]uthority\s+of\s+(?:the\s+)?([A-Z][\w''&\.\- ]{2,50}?)[,.;\n]",
@@ -585,6 +695,50 @@ def _clean_publisher(val: str) -> str:
     return val
 
 
+def _devanagari_publisher(text: str) -> str:
+    """Publisher from Devanagari imprint blocks.
+
+    'क्षेमराज श्रीकृष्णदासश्रेष्टिना / मुम्बय्यां / स्वकीये श्रीवेङ्कटेश्वर
+    स्टीम यन्त्रालये / उद्गयित्वा प्रकाशिता' -> 'क्षेमराज श्रीकृष्णदास';
+    'पता:- खेमराज श्रीकृष्णदास' -> 'खेमराज श्रीकृष्णदास'.
+    """
+    lines = [_clean_line(l) for l in text.splitlines()]
+    for line in lines:
+        m = DEVANAGARI_PATTA_RE.match(line)
+        if m:
+            cand = m.group(1).strip(" .,।॥")
+            if cand and DEVANAGARI_RE.search(cand) and garble_score(cand) < 0.10:
+                return cand
+    for idx, line in enumerate(lines):
+        if not DEVANAGARI_PUB_LINE_RE.search(line):
+            continue
+        for back in (2, 1):
+            j = idx - back
+            if j < 0:
+                continue
+            cand_line = lines[j]
+            if (DEVANAGARI_RE.search(cand_line) and len(cand_line.split()) <= 6
+                    and not DANDA_RE.search(cand_line)
+                    and not _is_sentence_like(cand_line)
+                    and garble_score(cand_line) < 0.06
+                    and not DEVANAGARI_PUB_LINE_RE.search(cand_line)):
+                cand = DEVANAGARI_GENITIVE_SUFFIX_RE.sub("", cand_line).strip(" .,।॥")
+                cand = re.sub(r"^(?:स्वकीये|श्रीयुत|समस्त)\s+", "", cand)
+                if cand:
+                    return cand
+        cand = DEVANAGARI_GENITIVE_SUFFIX_RE.sub("", line).strip(" .,।॥")
+        cand = re.sub(r"^(?:स्वकीये|श्रीयुत)\s+", "", cand)
+        if cand and DEVANAGARI_RE.search(cand):
+            return cand
+    return ""
+
+
+_SLIP_HEADER_PUBLISHER_RE = re.compile(
+    r"([A-Z][A-Za-z.'\u2019 ]{2,40}?(?:Temple\s+)?MSS\.?\s+Library)"
+    r"(?:\s*,\s*([A-Z][A-Za-z ]{2,20}))?"
+)
+
+
 def extract_publisher(text: str) -> str:
     collapsed = re.sub(r"[ \t]+", " ", text)
     for pattern in _PUBLISHER_PATTERNS:
@@ -603,24 +757,37 @@ def extract_publisher(text: str) -> str:
             return re.sub(r"^.*?\bMESSRS\.?\s*", "", line, flags=re.IGNORECASE).strip(" .,") or line
         if re.search(r"\b[A-Z]+\s+(UNIVERSITY\s+)?PRESS\b", line):
             return line.strip(" .,")
+    val = _devanagari_publisher(text)
+    if val and _valid_publisher(val):
+        return val
+    m = _SLIP_HEADER_PUBLISHER_RE.search(text)
+    if m and _valid_publisher(m.group(1)):
+        city = m.group(2) or ""
+        return (m.group(1) + (", " + city if city else "")).strip()
     return ""
 
 
 def extract_year(text: str) -> tuple[str, str]:
     """Return (year, note).  Handles CE years and Samvat/Shaka conversion."""
-    m = SAMVAT_RE.search(text)
-    if m:
-        sv = int(m.group(1))
-        if 1000 <= sv <= 2100:
-            return str(sv - 57), f"converted from Samvat {sv}"
-    m = SHAKA_RE.search(text)
-    if m:
-        sk = int(m.group(1))
-        if 1000 <= sk <= 2100:
-            return str(sk + 78), f"converted from Shaka {sk}"
+    dev = text.translate(str.maketrans("०१२३४५६७८९", "0123456789"))
+    for regex, conv, label in (
+        (SAMVAT_RE, -57, "Samvat"), (SHAKA_RE, +78, "Shaka"),
+        (re.compile(r"(?:संवत्|संवद्|संवत|संवद|सं\.|वि\.?\s*सं\.?)[\s\u200b-\u200f]*(\d{3,4})"), -57, "Samvat"),
+        (re.compile(r"(?:शक|शके|शुके|सके)[\s\u200b-\u200f]*[:\-]?[\s\u200b-\u200f]*(\d{3,4})"), +78, "Shaka"),
+    ):
+        m = regex.search(dev) or regex.search(text)
+        if m:
+            era = int(m.group(1))
+            if 1000 <= era <= 2100:
+                return str(era + conv), f"converted from {label} {m.group(1)}"
     m = re.search(r"\bPublication Year\s*[-–:]\s*(\d{4})", text, re.IGNORECASE)
     if m:
         return m.group(1), ""
+    m = re.search(r"\b(\d{4})\s*(?:ई\.?|ईस्वी|AD|A\.D\.)", dev)
+    if m:
+        y = int(m.group(1))
+        if 1400 <= y <= 2035:
+            return str(y), ""
     years = [int(y) for y in YEAR_RE.findall(text)]
     years = [y for y in years if 1400 <= y <= 2035]
     if years:

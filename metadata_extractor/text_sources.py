@@ -167,15 +167,18 @@ def _ink_ratio(pix) -> float:
     return 1.0 - sample[0] if sample else 0.0
 
 
+_DARK_TABLE = bytes(1 if v < 160 else 0 for v in range(256))
+
+
 def _ink_ratio_grayscale(doc, page) -> float:
-    """Cheap darkness measure on a small render (blank-page detection)."""
+    """Cheap darkness measure on a small render (blank-page detection).
+
+    The threshold table + bytes.translate/count keep this C-speed so that
+    counting blanks across an entire multi-hundred-page scanned book is fast.
+    """
     pix = page.get_pixmap(dpi=50, colorspace=pymupdf.csGRAY)
-    hist = [0] * 256
-    data = pix.samples
-    for b in data:
-        hist[b] += 1
+    dark = pix.samples.translate(_DARK_TABLE).count(1)
     total = pix.width * pix.height
-    dark = sum(hist[:160])
     return dark / total if total else 0.0
 
 
@@ -229,6 +232,37 @@ def scan_pdf(path: str, langs: str = OCR_LANGS, dpi: int = OCR_DPI) -> ScopedDoc
                 "blank": blank,
                 "ink": ink,
             })
+
+        # Dynamic scope: books whose first 2-3 pages are blank must not lose
+        # the real title page.  When the leading scoped pages are all blank,
+        # extend the head forward until readable content appears (bounded),
+        # then let the normal OCR pass cover the extra pages too.
+        head = doc_info.pages[:5]
+        leading_blanks = 0
+        for entry in head:
+            if entry["blank"]:
+                leading_blanks += 1
+            else:
+                break
+        if leading_blanks >= 2 and doc.page_count > 5:
+            seen = {p["number"] for p in doc_info.pages}
+            good = 0
+            for idx in range(5, min(doc.page_count, 5 + 5)):
+                if idx in seen:
+                    continue
+                page = doc[idx]
+                text = (page.get_text() or "").strip()
+                ink = _ink_ratio_grayscale(doc, page)
+                blank = len(text) < 2 and ink < BLANK_INK_RATIO
+                doc_info.pages.append({
+                    "number": idx, "text": text, "ocr_text": "",
+                    "ocr_conf": None, "blank": blank, "ink": ink,
+                })
+                if blank:
+                    continue
+                good += 1
+                if good >= 2:
+                    break
 
         # Second pass: OCR pages whose *effective* text (minus repeated
         # watermark/stamp lines printed on many pages) is too thin.
@@ -373,3 +407,29 @@ def is_notice_page(text: str) -> bool:
 
 def blank_count(doc_info: ScopedDoc) -> int:
     return sum(1 for p in doc_info.pages if p["blank"])
+
+
+def count_all_blank_pages(path: str) -> tuple[int, int]:
+    """Count blank pages across the WHOLE document (task: 'Blank Pages' must
+    reflect every page, not just the scanned scope).  Text pages are skipped
+    cheaply; only thin pages get a small render.  Returns (blanks, n_pages)."""
+    try:
+        doc = pymupdf.open(path)
+    except Exception:
+        return 0, 0
+    blanks, n_pages = 0, doc.page_count
+    try:
+        if doc.needs_pass and not doc.authenticate(""):
+            return 0, n_pages
+        for page in doc:
+            text = (page.get_text() or "").strip()
+            if len(text) >= MIN_TEXT_CHARS:
+                continue
+            ink = _ink_ratio_grayscale(doc, page)
+            if len(text) < 2 and ink < BLANK_INK_RATIO:
+                blanks += 1
+    except Exception:
+        pass
+    finally:
+        doc.close()
+    return blanks, n_pages

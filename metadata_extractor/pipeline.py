@@ -3,8 +3,9 @@
 import datetime
 import os
 import re
+import time
 
-from . import fields, filename_parser, text_sources
+from . import fields, filename_parser, text_sources, validator
 
 COLUMNS = [
     "Name", "Sr. no.", "Website Link", "BookID", "Name of the Book", "Publisher",
@@ -91,25 +92,47 @@ def build_row(path: str, sr_no: int, langs: str, dpi: int, nas_prefix: str = "")
         elif page_title and len(page_title) >= 4:
             title = page_title
             title_source = "title page"
-    elif (page_title
-          and fields._clean_line(page_title).lower() != fields._clean_line(title).lower()
-          and page_title_res is not None
-          and (page_title_res["author"] or page_title_res["editor"]
-               or page_title_res["translator"] or page_title_res["alt_title"])):
-        remarks.append(f"Title in book: {page_title}")
+    elif page_title and fields._clean_line(page_title).lower() != fields._clean_line(title).lower():
+        res = page_title_res
+        completed = fields.fuller_title(title, page_title) if res is not None else ""
+        if completed:
+            # Task 2: the filename title is sometimes a truncated form of the
+            # title printed in the book; keep the validated fuller form.
+            title = completed
+            remarks.append(f"Title completed from book: {completed}")
+        elif res is not None and (res["author"] or res["editor"]
+                                  or res["translator"] or res["alt_title"]):
+            remarks.append(f"Title in book: {page_title}")
 
     # --------------------------------------------------------------- author
     # Priority: filename author (trusted) -> catalog slip -> inside the PDF.
     # A missing author is left blank, never fabricated and never flagged.
-    author = fields._clean_line(fname["author"]).strip(" .,") if fname["author"] else ""
+    author = (fields.normalize_author_phrase(fields._clean_line(fname["author"]))
+              if fname["author"] else "")
     author_conf = 90 if author else 0
+    def _is_contributor(name: str) -> bool:
+        """Task 1 (red/orange): a slip or page 'author' that the book itself
+        presents as editor/translator is a contributor, never the author."""
+        if not name:
+            return False
+        key = fields._clean_line(name).strip(" .,").lower()
+        for res in page_results:
+            for contrib in [res.get("editor", ""), res.get("translator", ""),
+                            *res.get("contributors", [])]:
+                if contrib and key == fields._clean_line(contrib).strip(" .,").lower():
+                    return True
+        return False
+
     if not author and slip.get("author"):
-        cand = fields._clean_line(slip["author"]).strip(" .,")
-        if fields.is_plausible_author(cand):
-            author, author_conf = cand, 70
+        cand = fields.normalize_author_phrase(fields._clean_line(slip["author"]))
+        if cand and fields.is_plausible_author(cand):
+            if _is_contributor(cand):
+                remarks.append(f"slip name '{cand}' appears in the book as editor/translator; author left blank")
+            else:
+                author, author_conf = cand, 70
     if not author:
         for res in page_results:
-            cand = fields._clean_line(res["author"]).strip(" .,")
+            cand = fields.normalize_author_phrase(fields._clean_line(res["author"]).strip(" .,"))
             if cand and fields.is_plausible_author(cand):
                 c = fields.author_confidence(cand)
                 if c > author_conf:
@@ -160,6 +183,25 @@ def build_row(path: str, sr_no: int, langs: str, dpi: int, nas_prefix: str = "")
                     remarks.append("author recovered via 300-dpi OCR re-pass")
                     break
 
+    # Pages 6-10: some books carry 2-3 leading blank/notice pages, so the real
+    # title page sits just outside the 5-page head; OCR it before giving up.
+    if not author and doc.n_pages and not doc.error and doc.n_pages > 5:
+        for page_number in range(5, min(10, doc.n_pages)):
+            retry_text, retry_conf, _ = text_sources.ocr_page_at(
+                path, page_number, dpi=max(dpi, 300), langs=langs)
+            if not retry_text or text_sources.is_notice_page(retry_text):
+                continue
+            gate = 60 if fields.DEVANAGARI_RE.search(retry_text) else 45
+            if retry_conf < gate:
+                continue
+            res = fields.extract_title_author_from_page(retry_text)
+            cand = fields.normalize_author_phrase(fields._clean_line(res["author"]).strip(" .,"))
+            if cand and fields.is_plausible_author(cand):
+                author = cand
+                author_conf = max(author_conf, fields.author_confidence(cand) - 10)
+                remarks.append(f"author recovered from page {page_number + 1} (extended OCR)")
+                break
+
     for res in page_results:
         if res["editor"]:
             remarks.append(f"Editor: {res['editor']}")
@@ -182,7 +224,7 @@ def build_row(path: str, sr_no: int, langs: str, dpi: int, nas_prefix: str = "")
         state = "Unknown"
     if text_sources.langs_warning():
         remarks.append(text_sources.langs_warning())
-    blanks = text_sources.blank_count(doc)
+    blanks, n_all = text_sources.count_all_blank_pages(path)
     scanned = len(doc.pages)
     weighted = [(p["ocr_conf"], p.get("ocr_words", 0)) for p in doc.pages
                 if p["ocr_conf"] is not None and p.get("ocr_words", 0) >= 8]
@@ -206,7 +248,7 @@ def build_row(path: str, sr_no: int, langs: str, dpi: int, nas_prefix: str = "")
         "eGangotri", "Dharmartha Trust J&K") else ""
     row["Source of the data"] = source
     row["State"] = state
-    row["Blank Pages"] = f"{blanks} of {scanned} scanned"
+    row["Blank Pages"] = f"{blanks} of {n_all}"
     if year_note:
         remarks.append(year_note)
     if slip.get("pages") and doc.n_pages:
@@ -262,6 +304,11 @@ def build_row(path: str, sr_no: int, langs: str, dpi: int, nas_prefix: str = "")
     row["_review"] = bool(review) or confidence < 60
     row["_reason"] = "; ".join(review) if review else "low confidence"
     row["_missing"] = ", ".join(dict.fromkeys(missing))
+    fixes = validator.validate_and_clean(row)
+    if fixes:
+        row["Remarks"] = "; ".join([r for r in [row.get("Remarks", ""), *fixes] if r])
+        row["_reason"] = "; ".join([r for r in [row.get("_reason", ""), *fixes] if r])
+        row["_review"] = True
     if nas_prefix:
         row["NAS link"] = nas_prefix.rstrip("/") + "/" + os.path.relpath(path)
     return row
@@ -275,10 +322,15 @@ def process_folder(root: str, langs: str, dpi: int, nas_prefix: str = "") -> lis
                 pdfs.append(os.path.join(dirpath, f))
     pdfs.sort()
     rows = []
+    total = len(pdfs)
     for i, path in enumerate(pdfs, 1):
+        name = os.path.basename(path)
+        print(f"[{i}/{total}] Processing {name} ...", flush=True)
+        start = time.time()
         try:
             rows.append(build_row(path, i, langs, dpi, nas_prefix))
         except Exception as exc:
+            print(f"[{i}/{total}] FAILED  {name}: {exc}", flush=True)
             row = {c: "" for c in COLUMNS}
             row.update({
                 "Name": os.path.splitext(os.path.basename(path))[0],
@@ -289,4 +341,14 @@ def process_folder(root: str, langs: str, dpi: int, nas_prefix: str = "") -> lis
                 "_missing": "all fields",
             })
             rows.append(row)
+        else:
+            row = rows[-1]
+            elapsed = time.time() - start
+            print(
+                f"[{i}/{total}] Done     {name} ({elapsed:.1f}s) | "
+                f"author: {row.get('Name of the Author') or '-'} | "
+                f"publisher: {row.get('Publisher') or '-'} | "
+                f"year: {row.get('Year of Publishing') or '-'}",
+                flush=True,
+            )
     return rows

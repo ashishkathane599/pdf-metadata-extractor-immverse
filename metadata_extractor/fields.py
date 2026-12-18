@@ -497,6 +497,18 @@ def extract_title_author_from_page(page_text: str) -> dict:
             pool = [t for t in title_lines if not t[2]] or title_lines
         best = max(pool, key=lambda t: len(t[1]))
         result["title"] = best[1]
+
+    # Author-only page: the whole page is one person name (e.g. a half-title
+    # showing just 'BHATTA LAKSMIDHARA').  Only for very short pages, so full
+    # title pages are never mistaken for names.
+    if not result["author"] and len(lines) <= 3:
+        for line in lines:
+            words = line.split()
+            if (is_plausible_author(line) and author_confidence(line) >= 75
+                    and 1 <= len(words) <= 4 and not _is_sentence_like(line)
+                    and not re.search(r"\b(?:AND|&|OF)\b", line, re.IGNORECASE)):
+                result["author"] = _clean_author_name(line)
+                break
     return result
 
 

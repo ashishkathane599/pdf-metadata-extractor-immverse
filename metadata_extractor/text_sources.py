@@ -8,8 +8,11 @@ For every page in scope we collect:
 """
 
 import io
+import os
 import re
+import shutil
 import subprocess
+from pathlib import Path
 
 import pymupdf
 
@@ -19,6 +22,59 @@ BLANK_INK_RATIO = 0.002
 MIN_TEXT_CHARS = 40
 
 _LANGS_WARNING = ""
+_TESSERACT_CMD = None
+_TESSERACT_PATH_OVERRIDE = ""
+
+
+def set_tesseract_path(path: str):
+    """CLI override for the tesseract executable location."""
+    global _TESSERACT_CMD, _TESSERACT_PATH_OVERRIDE
+    _TESSERACT_PATH_OVERRIDE = path
+    _TESSERACT_CMD = None
+
+
+def tesseract_cmd() -> list | None:
+    """Locate the tesseract executable: override -> PATH -> standard Windows
+    install locations.  Returns the command prefix or None with a warning."""
+    global _TESSERACT_CMD, _LANGS_WARNING
+    if _TESSERACT_CMD is not None:
+        return _TESSERACT_CMD
+    exe = None
+    if _TESSERACT_PATH_OVERRIDE:
+        candidate = Path(_TESSERACT_PATH_OVERRIDE)
+        if candidate.is_dir():
+            candidate = candidate / "tesseract.exe"
+        if candidate.exists():
+            exe = str(candidate)
+    if not exe:
+        exe = shutil.which("tesseract")
+    if not exe and os.name == "nt":
+        env = os.environ
+        bases = [
+            Path(env.get("LOCALAPPDATA", "")) / "Programs" / "Tesseract-OCR" / "tesseract.exe",
+            Path(env.get("ProgramFiles", r"C:\Program Files")) / "Tesseract-OCR" / "tesseract.exe",
+            Path(env.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Tesseract-OCR" / "tesseract.exe",
+            Path(r"C:\Program Files\Tesseract-OCR\tesseract.exe"),
+            Path(r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe"),
+        ]
+        if env.get("TESSERACT_PATH"):
+            bases.insert(0, Path(env["TESSERACT_PATH"]) / "tesseract.exe")
+            bases.insert(0, Path(env["TESSERACT_PATH"]))
+        for candidate in bases:
+            try:
+                if candidate.exists():
+                    exe = str(candidate)
+                    break
+            except OSError:
+                continue
+    _TESSERACT_CMD = [exe] if exe else None
+    if not exe:
+        _LANGS_WARNING = (
+            "tesseract not found on PATH or in standard install locations; "
+            "OCR disabled - install Tesseract (UB-Mannheim build on Windows) "
+            "or set TESSERACT_PATH to the tesseract.exe folder"
+        )
+    return _TESSERACT_CMD
 
 
 def resolve_langs(requested: str) -> str:
@@ -29,9 +85,12 @@ def resolve_langs(requested: str) -> str:
     the pipeline alive (with a warning surfaced in the Excel Remarks).
     """
     global _LANGS_WARNING
+    cmd = tesseract_cmd()
+    if not cmd:
+        return ""
     try:
         out = subprocess.run(
-            ["tesseract", "--list-langs"], capture_output=True, timeout=30
+            cmd + ["--list-langs"], capture_output=True, timeout=30
         ).stdout.decode("utf-8", "replace")
         installed = {line.strip() for line in out.splitlines() if line.strip()}
         installed.discard("langs")
@@ -66,8 +125,11 @@ def _ocr_tsv(png_bytes: bytes, langs: str) -> tuple[str, float]:
     Words are re-grouped into lines via the TSV block/par/line indexes so that
     title-page layout (standalone 'OF', 'BY <name>' lines) is preserved.
     """
+    cmd = tesseract_cmd()
+    if not cmd:
+        return "", 0.0, 0
     proc = subprocess.run(
-        ["tesseract", "stdin", "stdout", "-l", langs, "--psm", "3", "tsv"],
+        cmd + ["stdin", "stdout", "-l", langs, "--psm", "3", "tsv"],
         input=png_bytes, capture_output=True,
     )
     lines = proc.stdout.decode("utf-8", "replace").splitlines()

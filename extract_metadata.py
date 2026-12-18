@@ -23,11 +23,17 @@ def main():
     ap.add_argument("--langs", default="san+eng", help="Tesseract languages, e.g. san+eng, hin, mar")
     ap.add_argument("--dpi", type=int, default=200, help="OCR render DPI")
     ap.add_argument("--nas-prefix", default="", help="Optional NAS URL prefix for the 'NAS link' column")
+    ap.add_argument("--tesseract-path", default="", dest="tesseract_path",
+                    help="Path to the tesseract executable or its folder (auto-detected on Windows if omitted)")
     args = ap.parse_args()
 
     if not os.path.isdir(args.input):
         print(f"error: not a folder: {args.input}", file=sys.stderr)
         sys.exit(2)
+
+    if args.tesseract_path:
+        from metadata_extractor import text_sources
+        text_sources.set_tesseract_path(args.tesseract_path)
 
     out = args.output or os.path.join(
         os.path.dirname(os.path.abspath(args.input)) or ".",

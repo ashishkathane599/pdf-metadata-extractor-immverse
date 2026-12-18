@@ -19,6 +19,16 @@ routed to Needs Review instead of crashing the run.
   ```bash
   sudo apt-get install tesseract-ocr tesseract-ocr-san tesseract-ocr-hin tesseract-ocr-mar
   ```
+- **Windows**: install the [UB-Mannheim tesseract build](https://github.com/UB-Mannheim/tesseract/wiki)
+  and select **Sanskrit (san)**, **Hindi (hin)**, **Marathi (mar)** language
+  data in the installer. The system auto-detects
+  `C:\Program Files\Tesseract-OCR\tesseract.exe` (and `%LOCALAPPDATA%\Programs\Tesseract-OCR`)
+  even when tesseract is not on PATH; otherwise pass it explicitly:
+  ```
+  python extract_metadata.py <folder> --tesseract-path "C:\Program Files\Tesseract-OCR"
+  ```
+  If OCR is unavailable, every row's Remarks column says so and
+  Language/Script/State fall back to `Unknown`.
 
 ```bash
 pip install -r requirements.txt

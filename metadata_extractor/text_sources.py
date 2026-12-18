@@ -246,8 +246,7 @@ def scan_pdf(path: str, langs: str = OCR_LANGS, dpi: int = OCR_DPI) -> ScopedDoc
             if needs_ocr:
                 try:
                     page = doc[entry["number"]]
-                    pix = page.get_pixmap(dpi=dpi)
-                    png = pix.tobytes("png")
+                    png = page.get_pixmap(dpi=dpi).tobytes("png")
                     ocr_text, conf, n_words = _ocr_tsv(png, langs)
                     entry["ocr_text"] = ocr_text.strip()
                     entry["ocr_conf"] = round(conf, 1)
@@ -280,12 +279,56 @@ def ocr_page_at(path: str, page_number: int, dpi: int = 300, langs: str = OCR_LA
         if doc.needs_pass and not doc.authenticate(""):
             return "", 0.0, 0
         pix = doc[page_number].get_pixmap(dpi=dpi)
-        text, conf, n_words = _ocr_tsv(pix.tobytes("png"), resolve_langs(langs))
+        text, conf, n_words, _ = ocr_with_choice(pix.tobytes("png"), resolve_langs(langs))
         return text.strip(), conf, n_words
     except Exception:
         return "", 0.0, 0
     finally:
         doc.close()
+
+
+def preprocess_png(png_bytes: bytes) -> bytes | None:
+    """OpenCV cleanup for degraded scans: denoise, adaptive binarisation,
+    deskew.  Returns None (caller keeps the raw image) when cv2 is missing or
+    preprocessing fails — the feature is strictly optional."""
+    try:
+        import cv2
+        import numpy as np
+    except Exception:
+        return None
+    try:
+        arr = np.frombuffer(png_bytes, np.uint8)
+        img = cv2.imdecode(arr, cv2.IMREAD_GRAYSCALE)
+        if img is None or img.size == 0:
+            return None
+        img = cv2.medianBlur(img, 3)
+        img = cv2.adaptiveThreshold(
+            img, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 35, 15)
+        coords = np.column_stack(np.where(img > 0))
+        if len(coords) > 100:
+            angle = cv2.minAreaRect(coords.astype(np.float32))[-1]
+            angle = -(90 + angle) if angle < -45 else -angle
+            if 0.3 < abs(angle) < 15:
+                h, w = img.shape
+                matrix = cv2.getRotationMatrix2D((w // 2, h // 2), angle, 1.0)
+                img = cv2.warpAffine(img, matrix, (w, h), flags=cv2.INTER_CUBIC,
+                                     borderMode=cv2.BORDER_REPLICATE)
+        ok, buf = cv2.imencode(".png", img)
+        return buf.tobytes() if ok else None
+    except Exception:
+        return None
+
+
+def ocr_with_choice(png_bytes: bytes, langs: str) -> tuple[str, float, int, bool]:
+    """OCR raw vs preprocessed and keep the better result (confidence x words).
+    Returns (text, confidence, word_count, preprocessed_won)."""
+    text, conf, n = _ocr_tsv(png_bytes, langs)
+    pre = preprocess_png(png_bytes)
+    if pre:
+        t2, c2, n2 = _ocr_tsv(pre, langs)
+        if c2 * max(n2, 1) > conf * max(n, 1):
+            return t2, c2, n2, True
+    return text, conf, n, False
 
 
 def _repeated_lines(doc_info: ScopedDoc, min_pages: int = 3) -> set[str]:

@@ -77,6 +77,9 @@ python extract_metadata.py /data/eGangotri/sanskrit -o metadata.xlsx --langs san
        `OR <alternative title>`
      A missing author triggers an **adaptive re-pass at 300 dpi** over the
      first pages (low-confidence scans often reveal the author only then).
+     That re-pass uses **OpenCV image cleanup** (denoise, adaptive
+     binarisation, deskew) when `opencv-python-headless` is installed, keeping
+     whichever OCR result — raw or cleaned — scores better.
      **If no author is found anywhere, the field is left blank** — never
      fabricated, never flagged as an error.
    - Filenames may also name the author as a trailing

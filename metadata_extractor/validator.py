@@ -62,6 +62,12 @@ def _validate_year(row: dict, fixes: list[str]):
     year = _clean_cell(row.get("Year of Publishing"))
     if not year:
         return
+    # Era statements kept as printed ('शके १८२६, संवत् १९६१', '१९९७ विक्रमी')
+    if fields.DEVANAGARI_RE.search(year) or re.search(r"[०-९]", year):
+        if not re.search(r"[०-९\d]", year):
+            fixes.append(f"year removed (no digits): '{year}'")
+            row["Year of Publishing"] = ""
+        return
     if not re.fullmatch(r"\d{4}", year) or not (1400 <= int(year) <= 2035):
         fixes.append(f"year removed (out of range): '{year}'")
         row["Year of Publishing"] = ""

@@ -60,33 +60,45 @@ python extract_metadata.py /data/eGangotri/sanskrit -o metadata.xlsx --langs san
    blank pages reliably, and OCRs only pages whose *effective* text (minus
    repeated watermark/stamp lines printed on many pages) is too thin.
    Tesseract TSV line grouping preserves title-page layout and yields a
-   per-page word confidence.
+   per-page word confidence. **Pages whose OCR text contains Devanagari get a
+   second pass with the high-quality Sanskrit model** (tessdata_best
+   `san.traineddata`, auto-downloaded to `tessdata_best/` next to the script
+   on first use, or point `--tessdata-dir` / the `TESSDATA_BEST` env var at an
+   existing copy); the cleaner of the two results is kept, and the feature
+   silently falls back to the standard model when the file is unavailable.
 2. **Filename parsing** (`filename_parser.py`): every file starts with a
    numeric BookID followed by the book name; some files also carry the author
    after it, separated by `%` (`ID%Title%Author`) or a hyphen with an adjacent
    space (`ID Title - Author`, `ID Title- Author`, `ID Title -Author`).
-   **BookID and title from the filename are authoritative and are never
-   overwritten by text found inside the PDF.** The one exception: when the
-   in-book title is a validated, strictly longer extension of the filename
-   title (same beginning, extra words at the end), the fuller form is used and
-   `Remarks` records `Title completed from book: …`. Any other differing
-   in-book title is recorded in Remarks instead.
+   **BookID always comes from the filename.** For the title, the form printed
+   in the book wins (catalog-slip title first, then the title page — often
+   fuller than the filename transliteration, e.g. `KRTYAKALPATARU,
+   Vol. V. DANAKANDA` or Devanagari `श्रीमनुस्मृतिः`); the filename form is
+   preserved in Remarks as `Title from filename: …` and used as fallback when
+   nothing readable is found inside the PDF.
 3. **Field extraction** (`fields.py`):
-   - Author precedence: **filename author <-> in-book cross-check -> catalog
-     slip -> inside the PDF**. When the filename carries an author AND the
-     book yields one, the two are compared (`name_similarity`, tolerant of
-     OCR garble and word order): if they agree (ratio >= 0.55) the OCR'd
-     in-book form is used; if they disagree the filename form is kept and the
-     book hit is noted in Remarks. Without a filename author the book's
-     author is used. Inside the PDF the author is looked for in these
-     layouts:
+   - Author precedence: **catalog slip -> filename author <-> in-book
+     cross-check -> inside the PDF**. The slip is the book's own catalog data
+     (often Devanagari, e.g. `महादेवः` for filename `Mahadeva`). When the
+     filename carries an author AND the book yields one, the two are compared
+     (`name_similarity`, tolerant of OCR garble and word order): if they agree
+     (ratio >= 0.55) the OCR'd in-book form is used; if they disagree the
+     filename form is kept and the book hit is noted in Remarks. Inside the
+     PDF the author is looked for in these layouts:
      - `<TITLE> / OF / <AUTHOR>` (standalone `OF` line — OCR variants like
-       `oF`/`0F` included — or inline, either case: `<TITLE> OF <AUTHOR>`)
+       `oF`/`0F` included — or inline, either case: `<TITLE> OF <AUTHOR>`),
+       half-title lines beginning with lowercase `of <AUTHOR>`
      - `<AUTHOR>'S / <TITLE>` (possessive style, standalone or inline)
      - `<TITLE> BY <AUTHOR>` (inline or `BY` on the next line),
        `OR <alternative title>`
      - Devanagari author markers on title pages: `<नाम>कृत`,
        `<नाम>विरचित`, `<नाम>प्रणीत` (e.g. `श्रीविज्ञानेश्वरकृतमिताक्षरा`)
+     Names the book itself presents as editor/translator are excluded from the
+     in-book author (but a catalog-slip author is trusted). Initials and
+     credentials after a name are cleaned (`Bhartrhari, M. B.` ->
+     `Bhartrhari`, `…, M.A` stripped), dedication phrases
+     (`RESPECT AND ADMIRATION`), prose continuations (`…, and the still …`)
+     and library-catalog inverted names (`JUDGE, H. M`) are rejected.
      A missing author triggers an **adaptive re-pass at 300 dpi** over the
      first pages, then over **pages 6-10** (books whose title page sits behind
      2-3 leading blank/notice pages), (low-confidence scans often reveal the
@@ -120,19 +132,26 @@ python extract_metadata.py /data/eGangotri/sanskrit -o metadata.xlsx --langs san
      `X, connected with Y` -> `Y`.
    - **Notice pages are skipped**: Google Books / HathiTrust / DLI boilerplate
      and library return-slip pages contribute nothing to title or author.
-   - Years: CE years 1400-2035, plus Samvat (`-57`) and Shaka (`+78`) conversion,
-     including Devanagari numerals (`संवत् १९६१` -> 1904) with OCR-noise
-     tolerance.
-   - Publisher: imprint lines and prose forms — `… UNIVERSITY PRESS`,
-     `MESSRS …`, series lines (`… ORIENTAL SERIES`, `… SANSKRIT SERIES`),
-     `printed by … at … Press`, `Printed at the "X" Steam Press`,
-     `at the X Press`, multi-line `Published under the Authority
-     of / on behalf of …` (with OCR-noise tolerance such as `ander` for
-     `under`), **Devanagari imprints** (`… यन्त्रालये … प्रकाशिता`,
-     `मुद्रित`, `पता:- खेमराज श्रीकृष्णदास`), and catalog-slip headers
-     (`Shri Raghunatha Temple MSS. Library, JAMMU`). Royal/government phrases
-     (`His Highness`, `Maharaja`, `Government`) are rejected as publishers,
-     never skipped silently.
+   - Years: CE years 1400-2035; Devanagari era statements are **kept as
+     printed** (`शके १८२६, संवत् १९६१`, `१९९७ विक्रमी`) instead of being
+     converted, with OCR-noise filtering; Latin `Samvat 1826` / `S. 1826` /
+     `Shaka …` forms are still converted to CE (`-57` / `+78`).
+   - Publisher: imprint lines and prose forms — institutional publishers
+     (`Asiatic Society of Bengal`, `Oriental Institute, Baroda`),
+     firm names (`GOPAL NARAYAN & Co.` after a `BOMBAY:` line),
+     `… UNIVERSITY PRESS`, `MESSRS …`, series lines (`… ORIENTAL SERIES`,
+     `… SANSKRIT SERIES`), `printed by … at … Press`,
+     `Printed at the "X" Steam Press`, `at the X Press`, multi-line
+     `Published under the Authority of / on behalf of …` (checked before the
+     press-name patterns, with OCR-noise tolerance such as `ander` for
+     `under`; the captured institution — e.g. `Government of Travancore` —
+     is kept, not its press), **Devanagari imprints** (`… यन्त्रालये …
+     प्रकाशिता`, `मुद्रित`, `पता:- खेमराज श्रीकृष्णदास` — strictly gated
+     against OCR garble, Latin leakage and junk characters), and
+     catalog-slip headers (`Shri Raghunatha Temple MSS. Library, JAMMU`).
+     Leading `BY` / `Published by` prefixes are stripped from captured
+     values. Royal patronage phrases (`His Highness`, `Maharaja`) are
+     rejected as publishers, never skipped silently.
    - Script and language: Unicode-range detection (Devanagari, Bengali,
      Gujarati, Kannada, Tamil, Telugu, Malayalam, Oriya, Arabic, Latin) with
      marker-word scoring to separate Sanskrit / Hindi / Marathi, and diacritic

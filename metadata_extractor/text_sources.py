@@ -12,6 +12,8 @@ import os
 import re
 import shutil
 import subprocess
+import sys
+import urllib.request
 from pathlib import Path
 
 import pymupdf
@@ -24,6 +26,11 @@ MIN_TEXT_CHARS = 40
 _LANGS_WARNING = ""
 _TESSERACT_CMD = None
 _TESSERACT_PATH_OVERRIDE = ""
+_TESSDATA_DIR_OVERRIDE = ""
+_SAN_BEST_DIR = None
+_SAN_BEST_CHECKED = False
+DEVANAGARI_CHAR_RE = re.compile(r"[\u0900-\u097F]")
+SAN_TRAINEDDATA_URL = "https://github.com/tesseract-ocr/tessdata_best/raw/main/san.traineddata"
 
 
 def set_tesseract_path(path: str):
@@ -31,6 +38,14 @@ def set_tesseract_path(path: str):
     global _TESSERACT_CMD, _TESSERACT_PATH_OVERRIDE
     _TESSERACT_PATH_OVERRIDE = path
     _TESSERACT_CMD = None
+
+
+def set_tessdata_dir(path: str):
+    """CLI override for the folder holding the high-quality Sanskrit model."""
+    global _TESSDATA_DIR_OVERRIDE, _SAN_BEST_DIR, _SAN_BEST_CHECKED
+    _TESSDATA_DIR_OVERRIDE = path
+    _SAN_BEST_DIR = None
+    _SAN_BEST_CHECKED = False
 
 
 def tesseract_cmd() -> list | None:
@@ -119,8 +134,46 @@ def langs_warning() -> str:
     return _LANGS_WARNING
 
 
-def _ocr_tsv(png_bytes: bytes, langs: str) -> tuple[str, float]:
-    """Run tesseract, return (text, mean word confidence 0-100).
+def sanskrit_tessdata_dir() -> str | None:
+    """Folder with the high-quality (tessdata_best) Sanskrit model, or None.
+
+    Search order: --tessdata-dir override, TESSDATA_BEST env var,
+    <repo>/tessdata_best, <current dir>/tessdata_best.  When the model file is
+    missing it is downloaded once (about 25 MB) so the improved Devanagari OCR
+    works out of the box; a silent fallback keeps the pipeline running offline.
+    """
+    global _SAN_BEST_DIR, _SAN_BEST_CHECKED
+    if _SAN_BEST_CHECKED:
+        return _SAN_BEST_DIR
+    _SAN_BEST_CHECKED = True
+    candidates = []
+    if _TESSDATA_DIR_OVERRIDE:
+        candidates.append(Path(_TESSDATA_DIR_OVERRIDE))
+    if os.environ.get("TESSDATA_BEST"):
+        candidates.append(Path(os.environ["TESSDATA_BEST"]))
+    pkg_root = Path(__file__).resolve().parent.parent
+    candidates.append(pkg_root / "tessdata_best")
+    candidates.append(Path.cwd() / "tessdata_best")
+    for cand in candidates:
+        if (cand / "san.traineddata").exists():
+            _SAN_BEST_DIR = str(cand)
+            return _SAN_BEST_DIR
+    target = candidates[-2]
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+        print("Downloading high-quality Sanskrit OCR model (tessdata_best) ...", flush=True)
+        urllib.request.urlretrieve(SAN_TRAINEDDATA_URL, target / "san.traineddata")
+        _SAN_BEST_DIR = str(target)
+        print(f"  saved to {target}", flush=True)
+    except Exception as exc:
+        print(f"  Sanskrit model download failed ({exc.__class__.__name__}); "
+              f"using the standard model", flush=True)
+        _SAN_BEST_DIR = None
+    return _SAN_BEST_DIR
+
+
+def _ocr_tsv(png_bytes: bytes, langs: str, tessdata_dir: str | None = None) -> tuple[str, float, int]:
+    """Run tesseract, return (text, mean word confidence 0-100, word count).
 
     Words are re-grouped into lines via the TSV block/par/line indexes so that
     title-page layout (standalone 'OF', 'BY <name>' lines) is preserved.
@@ -128,8 +181,12 @@ def _ocr_tsv(png_bytes: bytes, langs: str) -> tuple[str, float]:
     cmd = tesseract_cmd()
     if not cmd:
         return "", 0.0, 0
+    # '-c tessedit_create_tsv=1' instead of the 'tsv' config file: a custom
+    # --tessdata-dir would otherwise hide the installed configs directory
+    extra = ["--tessdata-dir", tessdata_dir] if tessdata_dir else []
     proc = subprocess.run(
-        cmd + ["stdin", "stdout", "-l", langs, "--psm", "3", "tsv"],
+        cmd + extra + ["stdin", "stdout", "-l", langs, "--psm", "3",
+                       "-c", "tessedit_create_tsv=1"],
         input=png_bytes, capture_output=True,
     )
     lines = proc.stdout.decode("utf-8", "replace").splitlines()
@@ -254,6 +311,7 @@ def scan_pdf(path: str, langs: str = OCR_LANGS, dpi: int = OCR_DPI) -> ScopedDoc
                     page = doc[entry["number"]]
                     png = page.get_pixmap(dpi=dpi).tobytes("png")
                     ocr_text, conf, n_words = _ocr_tsv(png, langs)
+                    ocr_text, conf, n_words = _sanskrit_refine(png, ocr_text, conf, n_words)
                     entry["ocr_text"] = ocr_text.strip()
                     entry["ocr_conf"] = round(conf, 1)
                     entry["ocr_words"] = n_words
@@ -325,16 +383,43 @@ def preprocess_png(png_bytes: bytes) -> bytes | None:
         return None
 
 
+def _sanskrit_refine(png_bytes: bytes, text: str, conf: float, words: int) -> tuple[str, float, int]:
+    """Second OCR pass with the high-quality Sanskrit model (tessdata_best),
+    applied ONLY to pages whose text contains Devanagari.  The better of the
+    two results (confidence x words, garble-penalised) is kept; silently
+    skipped when the model is unavailable."""
+    best_dir = sanskrit_tessdata_dir()
+    if not best_dir or not text or not DEVANAGARI_CHAR_RE.search(text):
+        return text, conf, words
+    try:
+        t2, c2, n2 = _ocr_tsv(png_bytes, "san", tessdata_dir=best_dir)
+    except Exception:
+        return text, conf, words
+    if not t2:
+        return text, conf, words
+    from . import fields
+    g1, g2 = fields.garble_score(text), fields.garble_score(t2)
+    # The best-model pass wins when it is at least as clean with a comparable
+    # word yield, or when the standard pass is badly garbled and the Sanskrit
+    # pass is much cleaner.  Otherwise keep the standard result.
+    if (g2 <= g1 and n2 >= words) or (g1 > 0.05 and g2 < 0.6 * g1):
+        return t2.strip(), round(c2, 1), n2
+    return text, conf, words
+
+
 def ocr_with_choice(png_bytes: bytes, langs: str) -> tuple[str, float, int, bool]:
-    """OCR raw vs preprocessed and keep the better result (confidence x words).
+    """OCR raw vs preprocessed and keep the better result (confidence x words),
+    then refine Devanagari pages with the Sanskrit model.
     Returns (text, confidence, word_count, preprocessed_won)."""
     text, conf, n = _ocr_tsv(png_bytes, langs)
+    pre_won = False
     pre = preprocess_png(png_bytes)
     if pre:
         t2, c2, n2 = _ocr_tsv(pre, langs)
         if c2 * max(n2, 1) > conf * max(n, 1):
-            return t2, c2, n2, True
-    return text, conf, n, False
+            text, conf, n, pre_won = t2, c2, n2, True
+    text, conf, n = _sanskrit_refine(pre if pre_won else png_bytes, text, conf, n)
+    return text, conf, n, pre_won
 
 
 def _repeated_lines(doc_info: ScopedDoc, min_pages: int = 3) -> set[str]:

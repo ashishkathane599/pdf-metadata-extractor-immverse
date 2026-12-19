@@ -25,15 +25,20 @@ def main():
     ap.add_argument("--nas-prefix", default="", help="Optional NAS URL prefix for the 'NAS link' column")
     ap.add_argument("--tesseract-path", default="", dest="tesseract_path",
                     help="Path to the tesseract executable or its folder (auto-detected on Windows if omitted)")
+    ap.add_argument("--tessdata-dir", default="", dest="tessdata_dir",
+                    help="Folder containing the high-quality Sanskrit san.traineddata "
+                         "(tessdata_best); auto-downloaded on first Devanagari page if omitted")
     args = ap.parse_args()
 
     if not os.path.isdir(args.input):
         print(f"error: not a folder: {args.input}", file=sys.stderr)
         sys.exit(2)
 
+    from metadata_extractor import text_sources
     if args.tesseract_path:
-        from metadata_extractor import text_sources
         text_sources.set_tesseract_path(args.tesseract_path)
+    if args.tessdata_dir:
+        text_sources.set_tessdata_dir(args.tessdata_dir)
 
     out = args.output or os.path.join(
         os.path.dirname(os.path.abspath(args.input)) or ".",

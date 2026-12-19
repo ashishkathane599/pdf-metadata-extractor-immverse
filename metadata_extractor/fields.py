@@ -88,7 +88,7 @@ DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
 # Invalid Devanagari: virama directly followed by a vowel sign (broken conjuncts
 # typical of noisy Sanskrit OCR such as 'क्ृत').
 DEVANAGARI_GARBLED_RE = re.compile(r"्[\u093E-\u094A\u094C\u0943\u0949\u0902\u0903]")
-JUNK_CHARS_RE = re.compile(r"['\"`|~^_@#*{}\[\]<>!]")
+JUNK_CHARS_RE = re.compile(r"[\"`|~^_@#*{}\[\]<>!]")
 
 
 def garble_score(text: str) -> float:
@@ -104,6 +104,22 @@ def garble_score(text: str) -> float:
 # 'X is an epitome of Y'.  A descendant/descriptive tail must never be kept.
 OF_THE_AUTHOR_RE = re.compile(
     r"\b(?:of the author|descendant|grandson|descendang|compiler|colophon)\b",
+    re.IGNORECASE,
+)
+# Dedication / preface phrases ('With respect and admiration', 'In gratitude')
+# extracted from all-caps dedication blocks — never person names.
+ABSTRACT_NOUNS = {
+    "respect", "admiration", "gratitude", "homage", "affection", "remembrance",
+    "devotion", "humility", "regards", "thanks", "thankfulness", "obliged",
+    "sincere", "faithful", "humble", "servant", "friend", "kindness", "memories",
+}
+# Library/catalog entry style: 'JUDGE, H. M' / 'KHISTE, PANDIT NARAYANA ...' —
+# surname-first inverted names appear in book lists, not on title pages.
+CATALOG_INVERTED_RE = re.compile(r"^([A-Z][A-Z\s.'\-]+),\s+(.+)$")
+INITIALS_TAIL_RE = re.compile(r",\s*(?:[A-Z]\.\s*)+[A-Z]?\s*$")
+TRAILING_CREDENTIAL_RE = re.compile(
+    r"\s*,?\s*(?:M\.?A\.?|B\.?A\.?|B\.?L\.?|M\.?R\.?A\.?S\.?|F\.?R\.?A\.?S\.?|"
+    r"M\.?A\s*\([^)]*\)|B\.?A\s*\([^)]*\))\s*$",
     re.IGNORECASE,
 )
 CONNECTED_WITH_RE = re.compile(r"^(.*?)\s*,?\s*connected with\s+(.+)$", re.IGNORECASE)
@@ -323,6 +339,20 @@ def is_plausible_author(text: str) -> bool:
     # Printer/publisher firms are never authors
     if re.search(r"&\s*(?:CO|SONS|COMPANY|BROS)\b", stripped, re.IGNORECASE):
         return False
+    # 'Kumirila Bhatta, and the still moro' — a prose continuation, never a name
+    if re.search(r",\s+and\b", stripped, re.IGNORECASE):
+        return False
+    # Dedication phrases: every word is a common/abstract word
+    alpha_tokens = [w.lower() for w in re.findall(r"[A-Za-z]+", stripped)]
+    if alpha_tokens and len(alpha_tokens) >= 2 and all(
+            w in STOPWORDS or w in ABSTRACT_NOUNS for w in alpha_tokens):
+        return False
+    m = CATALOG_INVERTED_RE.match(stripped)
+    if m and len(m.group(1).split()) <= 1:
+        tail = m.group(2)
+        if (re.match(r"^[A-Z]\.", tail) or HONORIFIC_RE.search(tail)
+                or len(tail.split()) > 3):
+            return False
     if garble_score(t) > 0.04:
         return False
     return True
@@ -381,9 +411,15 @@ def _looks_like_title(text: str) -> bool:
         return False
     if garble_score(t) > 0.04:
         return False
+    if re.search(r"[^।][|^_~]", t):
+        return False
     if NON_TITLE_RE.search(t):
         return False
-    if re.search(r"\.\s+\w", t):
+    # Mid-sentence periods disqualify, but 'Vol. V. DANAKANDA' /
+    # 'No. XI.' style enumerations are legitimate title text.
+    t_check = re.sub(r"\b(?:Vol|No|Pt|Part)s?\.\s*", "", t, flags=re.IGNORECASE)
+    t_check = re.sub(r"\b[IVXLC]+\.\s+(?=[A-Z])", "", t_check)
+    if re.search(r"\.\s+\w", t_check):
         return False
     if t.upper() in {"THE", "A", "AN", "BY", "OF", "OR", "TO"}:
         return False
@@ -391,7 +427,7 @@ def _looks_like_title(text: str) -> bool:
     if first.isascii() and first.islower():
         return False
     words = t.rstrip(" .,").split()
-    if words and words[-1].lower() in ("of", "the", "and", "to", "by", "for",
+    if words and words[-1].lower() in ("of", "the", "to", "by", "for",
                                        "in", "on", "from", "with"):
         return False
     if ROLE_RE.search(t) or IMPRINT_RE.search(t):
@@ -399,6 +435,8 @@ def _looks_like_title(text: str) -> bool:
     # Author plausibility with ':' relaxed (real titles contain colons);
     # digits still disqualify, so shelf-marks and junk stay out.
     t_relaxed = t.replace(":", "-")
+    t_relaxed = re.sub(r"\b(?:Vol|No|Pt|Part)s?\.\s*", "", t_relaxed, flags=re.IGNORECASE)
+    t_relaxed = re.sub(r"\b[IVXLC]+\.\s+(?=[A-Z])", "", t_relaxed)
     if is_plausible_author(t_relaxed) and len(t.split()) <= 6 and not _is_sentence_like(t):
         return True
     return False
@@ -428,6 +466,17 @@ def match_role(line: str) -> tuple[str, str] | None:
 def _clean_author_name(text: str) -> str:
     t = _clean_line(text).strip(" .,-–")
     t = re.sub(r"[''’]S\.?$", "", t, flags=re.IGNORECASE)
+    # 'Bhartrhari, M. B.' -> 'Bhartrhari'; 'NARAYAN CHANDRA BANDYOPADHYAYA, M.A'
+    # -> 'NARAYAN CHANDRA BANDYOPADHYAYA' (initials/credentials are not names)
+    for _ in range(2):
+        t = INITIALS_TAIL_RE.sub("", t.strip(" .,"))
+        t = TRAILING_CREDENTIAL_RE.sub("", t.strip(" .,"))
+    t = t.strip(" .,")
+    # 'Sri VAIDYANATHA DIXITA' -> 'VAIDYANATHA DIXITA' (honorific before an
+    # all-caps name is OCR duplication of श्री; mixed-case names keep it)
+    m = re.match(r"^(?:Sri|Shri|Sriman)\s+(.+)$", t)
+    if m and m.group(1).isupper():
+        t = m.group(1)
     return t.strip()
 
 
@@ -449,10 +498,13 @@ def extract_title_author_from_page(page_text: str) -> dict:
     i = 0
     title_lines = []
     author_idx = None
+    author_name_last_idx = None
+    title_start_idx = None
     while i < len(lines):
         line = lines[i]
         upper = line.upper().strip(" .:;,")
         compact = re.sub(r"\s+", "", upper)
+        bare = line.strip()
 
         if compact in {"OF", "0F"}:
             j = i + 1
@@ -468,6 +520,7 @@ def extract_title_author_from_page(page_text: str) -> dict:
                     if not result["author"]:
                         result["author"] = _clean_author_name(cand)
                         author_idx = i
+                        author_name_last_idx = j
                 break
             i += 1
             continue
@@ -478,6 +531,7 @@ def extract_title_author_from_page(page_text: str) -> dict:
                 if not result["author"]:
                     result["author"] = _clean_author_name(rest)
                     author_idx = i
+                    author_name_last_idx = i
             i += 1
             continue
 
@@ -495,8 +549,18 @@ def extract_title_author_from_page(page_text: str) -> dict:
                 if not result["author"]:
                     result["author"] = cand
                     author_idx = i
+                    author_name_last_idx = i
                 if not result["title"] and _looks_like_title(poss_inline.group(2)):
-                    result["title"] = _clean_line(poss_inline.group(2))
+                    title_parts = [_clean_line(poss_inline.group(2))]
+                    # The title often continues on the next line(s)
+                    # ("BHARTRIHARI'S NITIS'ATAKA AND / VAIRAGYAS'ATAKA.")
+                    j2 = i + 1
+                    while (j2 < len(lines) and _looks_like_title(lines[j2])
+                           and not match_role(lines[j2])):
+                        title_parts.append(lines[j2])
+                        j2 += 1
+                    result["title"] = " ".join(title_parts)
+                    title_start_idx = i
                 i += 1
                 continue
         elif poss_line:
@@ -505,10 +569,11 @@ def extract_title_author_from_page(page_text: str) -> dict:
                 if not result["author"]:
                     result["author"] = cand
                     author_idx = i
+                    author_name_last_idx = i
                 i += 1
                 continue
 
-        if upper == "OR":
+        if bare == "OR":
             j = i + 1
             alt = []
             while j < len(lines):
@@ -551,6 +616,7 @@ def extract_title_author_from_page(page_text: str) -> dict:
             if rest and is_plausible_author(rest):
                 result["author"] = rest.strip(" .,")
                 author_idx = i
+                author_name_last_idx = i
             else:
                 j = i + 1
                 collected = []
@@ -568,6 +634,7 @@ def extract_title_author_from_page(page_text: str) -> dict:
                 if collected:
                     result["author"] = ", ".join(collected)
                     author_idx = i
+                    author_name_last_idx = j - 1
                 i = j
                 continue
             i += 1
@@ -587,6 +654,17 @@ def extract_title_author_from_page(page_text: str) -> dict:
                     author_idx = i
                 i += 1
                 continue
+
+        # Half-title style: a line starting with lowercase 'of' + a person name
+        # ('of Bhartrhari' on the half-title page) is an author line.
+        half_of = re.match(r"^of\s+([A-Z].{2,60})$", line)
+        if half_of and not ROLE_RE.search(line):
+            cand = _clean_author_name(half_of.group(1))
+            if is_plausible_author(cand) and not result["author"]:
+                result["author"] = cand
+                author_idx = i
+            i += 1
+            continue
 
         # Inline '<TITLE> of <AUTHOR>' / '<TITLE> BY <AUTHOR>' inside scanned
         # books (either case; the title part stays in the filename rule).
@@ -613,11 +691,12 @@ def extract_title_author_from_page(page_text: str) -> dict:
                 is_plausible_author(line)
                 and author_confidence(line) >= 70
                 and len(words) <= 3
+                and not re.search(r"\b(?:AND|&|OF)\b", line, re.IGNORECASE)
             )
             title_lines.append((i, line, person_like))
         i += 1
 
-    if title_lines:
+    if not result["title"] and title_lines:
         if result["author"] and author_idx is not None:
             # A title normally precedes the author marker (OF / BY / 'S);
             # fall back to all candidates only when nothing preceded it.
@@ -625,19 +704,60 @@ def extract_title_author_from_page(page_text: str) -> dict:
             pool = pre or title_lines
         else:
             pool = [t for t in title_lines if not t[2]] or title_lines
-        best = max(pool, key=lambda t: len(t[1]))
-        result["title"] = best[1]
+        # Real titles span consecutive short lines ('THE' / 'NITISATAKA AND
+        # VAIRAGYASATAKA' / 'OF' ...): prefer the longest consecutive run.
+        runs, current = [], [pool[0]]
+        for prev, entry in zip(pool, pool[1:]):
+            if entry[0] == prev[0] + 1:
+                current.append(entry)
+            else:
+                runs.append(current)
+                current = [entry]
+        runs.append(current)
+        # Merge runs separated by a standalone 'or'/'and' connector line
+        # ('PARASARA DHARMA SAMHITA / or / PARASARA SMRITI' is one title)
+        merged = [runs[0]]
+        for run in runs[1:]:
+            gap = list(range(merged[-1][-1][0] + 1, run[0][0]))
+            if len(gap) == 1 and lines[gap[0]].strip().lower() in ("or", "and", "o r"):
+                merged[-1] = merged[-1] + [(gap[0], lines[gap[0]], False)] + run
+            else:
+                merged.append(run)
+        runs = merged
+        best_run = max(runs, key=lambda r: len(" ".join(t[1] for t in r)))
+        result["title"] = " ".join(t[1] for t in best_run)
+        title_start_idx = best_run[0][0]
+
+    # '<TITLE> / OF / <AUTHOR> / Vol. V. DANAKANDA': a short title-like line
+    # printed right after the author completes the title.
+    if (result["title"] and author_idx is not None and title_start_idx is not None
+            and title_start_idx < author_idx):
+        j = (author_name_last_idx if author_name_last_idx is not None
+             else author_idx) + 1
+        cont = []
+        while j < len(lines):
+            if match_role(lines[j]):
+                break
+            if _looks_like_title(lines[j]) and not _is_imprint(lines[j]):
+                cont.append(lines[j])
+                j += 1
+            else:
+                break
+        if cont and len(" ".join(cont)) <= 40:
+            result["title"] = f"{result['title']}, {' '.join(cont)}"
 
     # Author-only page: the whole page is one person name (e.g. a half-title
     # showing just 'BHATTA LAKSMIDHARA').  Only for very short pages, so full
     # title pages are never mistaken for names.
-    if not result["author"] and len(lines) <= 3:
+    if not result["author"] and len(lines) <= 3 and len(title_lines) <= 1:
         for line in lines:
             words = line.split()
             if (is_plausible_author(line) and author_confidence(line) >= 75
                     and 1 <= len(words) <= 4 and not _is_sentence_like(line)
                     and not re.search(r"\b(?:AND|&|OF)\b", line, re.IGNORECASE)):
                 result["author"] = _clean_author_name(line)
+                if result["title"] == result["author"]:
+                    result["title"] = ""
                 break
     if result["author"]:
         result["author"] = normalize_author_phrase(result["author"])
@@ -646,12 +766,13 @@ def extract_title_author_from_page(page_text: str) -> dict:
 
 NOTICE_WORDS_RE = re.compile(
     r"\b(copyright|purposes|commercial|domain|discoverable|preserved|online|"
-    r"world's|digitized by google|terms of use|removal)\b",
+    r"world's|digitized by google|terms of use|removal|all rights|rights reserved)\b",
     re.IGNORECASE,
 )
 NON_TITLE_RE = re.compile(
     r"\b(barcode|ean|ucc|licensed|postage|pre-pay|post\b|posted|postal|"
-    r"professor|lecturer|fellow|principal|registrar|curator|secretary)\b"
+    r"professor|lecturer|fellow|principal|registrar|curator|secretary|bepartment)\b"
+    r"|^\s*with\s+"
     r"|^\s*\d[\d\s]*$"
     r"|^[A-Za-z]{1,5}[\s\d.=]+$"
     r"|\bindl?\b\s*[\d.]",
@@ -677,30 +798,48 @@ CITY_FIXES = {
 }
 
 _PUBLISHER_PATTERNS = [
-    # Capitalised series / press lines
-    r"(?:^|\n)\s*([A-Z][A-Z''&\.\- ]{2,50}(?:SERIES|PRESS))\s*(?:\n|$)",
     # 'PUBLISHED BY\nPANDURANG JAWAJI,' — publisher named on the next line
-    r"(?is)\bpublished\s+by\s*\n\s*([A-Z][^\n]{2,60}?)[,.;\n]",
-    r"\bMESSRS\.?\s+([A-Z][\w''&\.\- ]{2,50})",
+    (r"(?is)\bpublished\s+by\s*\n\s*([A-Z][^\n]{2,60}?)[,.;\n]", False),
+    # 'Published under the Authority of the Government of Travancore' —
+    # the institution, not its press, is the publisher ('ander' = OCR noise)
+    (r"[Pp]ublished\s+(?:under|ander|undel)\s+the\s+[Aa]uthority\s+of\s+(?:the\s+)?([A-Z][\w''&\.\- ]{2,50}?)[,.;\n]", True),
+    (r"[Pp]ublished\s+on\s+behalf\s+of\s+(?:the\s+)?([A-Z][\w''&\.\- ]{2,50}?)[,.;\n]", True),
+    # Firm names: 'GOPAL NARAYAN & Co.,' (after a CITY: line or standalone)
+    (r"(?:^|\n)\s*[A-Z][A-Za-z ]{2,15}:\s*\n\s*([A-Z][\w''&\.\- ]{2,40}?\s*&\s*(?:Co|SONS|COMPANY|BROS)\.?)[,.\n]", False),
+    (r"(?:^|\n)\s*([A-Z][\w''&\.\- ]{2,40}?\s*&\s*(?:Co|SONS|COMPANY|BROS)\.?)[,.\n]", False),
+    # Capitalised series / press lines
+    (r"(?:^|\n)\s*([A-Z][A-Z''&\.\- ]{2,50}(?:SERIES|PRESS))\s*(?:\n|$)", False),
+    (r"\bMESSRS\.?\s+([A-Z][\w''&\.\- ]{2,50})", False),
     # 'PRINTED BY E. KEYS, AT THE GOVERNMENT PRESS.' (any case)
-    r"(?i)printed\s+by\s+[^,\n]+,\s+at\s+(?:the\s+)?([A-Z][\w''&\.\' ]{2,50}?\s*pr[oe]ss)",
+    (r"(?i)printed\s+by\s+[^,\n]+,\s+at\s+(?:the\s+)?([A-Z][\w''&\.\' ]{2,50}?\s*pr[oe]ss)", False),
     # 'PRINTED AT THE EDUCATION SOCIETY'S PRESS, CALCUTTA.' — press word kept
     # in the value; 'printed' tolerated missing/garbled ('ED AT THE ... PRESS')
-    r"(?i)(?:printed\s+)?at\s+the\s*([A-Z][\w'\u2019&\.\- ]{2,50}?\s*pr[oe]ss)\b",
-    # 'Printed at the "Shri Venkateshwar" Steam Press, Bombay' (quoted name)
-    r'[Pp]rinted\s+at\s+the\s*["\u201c\u2018\']?([A-Z][\w\'\u2019&\.\- ]{2,50}?)'
-    r'["\u201d\u2019]?\s+(?:Steam\s+)?[Pp]r[oe]ss\b',
+    (r"(?i)(?:printed\s+)?at\s+the\s*([A-Z][\w'\u2019&\.\- ]{2,50}?\s*pr[oe]ss)\b", False),
+    # 'Printed at the "Shri Venkateshwar" Steam Press, Bombay' (quoted name;
+    # 'atthe' and 'Pross' OCR garble tolerated), press kept in the value
+    (r'[Pp]rinted\s+at\s*(?:the)?\s*["\u201c\u2018\']?([A-Z][\w\'\u2019&\.\- ]{2,60}?'
+     r'["\u201d\u2019]?\s*(?:Steam\s+)?[Pp]r[oe]ss)\b', False),
     # '... by X at the Vidya Vilas Press, Benares' (comma optional after 'by X')
-    r"\bat\s+the\s+([A-Z][\w''&\.\- ]{2,40}?\s+[Pp]r[oe]ss)\b",
+    (r"\bat\s+the\s+([A-Z][\w''&\.\- ]{2,40}?\s+[Pp]r[oe]ss)\b", False),
     # Capitalised series / press names anywhere (after explicit 'printed at' forms)
-    r"\b([A-Z][\w''&\.\-]{2,30}(?:\s+[A-Z][\w''&\.\-]{1,20})*\s+(?:UNIVERSITY\s+)?[Pp]ress)\b",
+    (r"\b([A-Z][\w''&\.\-]{2,30}(?:\s+[A-Z][\w''&\.\-]{1,20})*\s+(?:UNIVERSITY\s+)?[Pp]ress)\b", False),
+    (r"[Pp]ublished\s+for\s+(?:the\s+)?([A-Z][\w''&\.\- ]{2,50}?)[,.;\n]", True),
     # Institutional publishers stated in prose, often across line breaks
-    # ('ander'/'undel' = OCR noise for 'under')
-    r"[Pp]ublished\s+(?:under|ander|undel)\s+the\s+[Aa]uthority\s+of\s+(?:the\s+)?([A-Z][\w''&\.\- ]{2,50}?)[,.;\n]",
-    r"[Pp]ublished\s+on\s+behalf\s+of\s+(?:the\s+)?([A-Z][\w''&\.\- ]{2,50}?)[,.;\n]",
-    r"[Pp]ublished\s+for\s+(?:the\s+)?([A-Z][\w''&\.\- ]{2,50}?)[,.;\n]",
-    r"\b[Pp]ublished\s+by\s+([A-Z][\w''&\.\- ]{2,50})",
+    (r"\b((?:Department|Ministry|Directorate)\s+of\s+[A-Z][\w'', ]{2,40}?)(?:\s*\n|$)", True),
+    (r"\b[Pp]ublished\s+by\s+([A-Z][\w''&\.\- ]{2,50})", False),
 ]
+
+# Institutional publishers stated without press/series keywords
+# ('Asiatic Society of Bengal.', 'Oriental Institute' next to a city line).
+_SOCIETY_PUB_RE = re.compile(
+    r"\b((?:Royal\s+|Asiatic\s+)*[A-Z][\w'.\u2019&\-]{2,30}?\s+Society\s+of\s+"
+    r"[A-Z][\w'.\u2019\- ]{2,30})[.,]?"
+)
+_INSTITUTE_PUB_RE = re.compile(
+    r"(?:^|\n)\s*(?:([A-Z][A-Za-z\u2019'.\- ]{2,20})\s*\n)?\s*"
+    r"((?:Government\s+)?Oriental\s+Institute)\s*(?:,?\s*\n?\s*([A-Z][A-Za-z ]{2,15}))?",
+    re.IGNORECASE,
+)
 
 # 'Government' alone is legitimate inside imprint values such as 'TRAVANCORE
 # GOVERNMENT PRESS' / 'AT THE GOVERNMENT PRESS'; only royal/government
@@ -718,7 +857,7 @@ _PUBLISHER_NOISE_START_RE = re.compile(
 )
 
 
-def _valid_publisher(val: str) -> bool:
+def _valid_publisher(val: str, allow_government: bool = False) -> bool:
     if len(val) < 5 or _is_sentence_like(val):
         return False
     if re.match(r"^\d", val):
@@ -727,7 +866,8 @@ def _valid_publisher(val: str) -> bool:
         return False
     if _PUBLISHER_NOISE_START_RE.match(val):
         return False
-    if _GOVERNMENT_REJECT_RE.search(val) and "press" not in val.lower():
+    if (_GOVERNMENT_REJECT_RE.search(val) and "press" not in val.lower()
+            and not allow_government):
         return False
     return True
 
@@ -737,16 +877,35 @@ _TRAILING_STOP = re.compile(
 
 
 def _clean_publisher(val: str) -> str:
-    val = re.sub(r"\s+", " ", val).strip(" .,;:-|")
+    val = re.sub(r"\s+", " ", val)
+    # quotation marks around press names are never part of the name
+    # (apostrophes in names like GAEKWAD'S are kept)
+    val = re.sub(r"[\"\u201c\u201d]", "", val)
+    val = val.strip(" .,;:-|\u2018\u2019'")
     # 'PRINTED AT THE TRAVANCORE GOVERNMENT PRESS' -> 'TRAVANCORE GOVERNMENT PRESS'
     val = re.sub(r"^\s*printed\s+at\s+the\s+", "", val, flags=re.IGNORECASE)
     val = re.sub(r"^\s*printed\s+and\s+published\s+(?:at|by)\s+the\s+", "", val, flags=re.IGNORECASE)
+    # 'BY JAINENDRA PRAKASH JAIN AT SHRI JAINENDRA PRESS' -> 'JAINENDRA ...'
+    val = re.sub(r"^\s*(?:published\s+)?by\s+", "", val, flags=re.IGNORECASE)
     while True:
         trimmed = _TRAILING_STOP.sub("", val).strip()
         if trimmed == val or not trimmed:
             break
         val = trimmed
     return val
+
+
+def _devanagari_imprint_ok(cand: str) -> bool:
+    """Strict check for Devanagari imprint values: no Latin letters, no junk
+    characters, no broken conjuncts, mostly Devanagari."""
+    if not cand or DEVANAGARI_GARBLED_RE.search(cand):
+        return False
+    if re.search(r"[A-Za-z]", cand) or re.search(r"['\"`|~^_@#*{}\[\]<>!]", cand):
+        return False
+    if garble_score(cand) > 0.03:
+        return False
+    dev = len(DEVANAGARI_RE.findall(cand))
+    return dev >= max(3, int(len(cand.replace(" ", "")) * 0.6))
 
 
 def _devanagari_publisher(text: str) -> str:
@@ -761,7 +920,7 @@ def _devanagari_publisher(text: str) -> str:
         m = DEVANAGARI_PATTA_RE.match(line)
         if m:
             cand = m.group(1).strip(" .,।॥")
-            if cand and DEVANAGARI_RE.search(cand) and garble_score(cand) < 0.10:
+            if _devanagari_imprint_ok(cand):
                 return cand
     for idx, line in enumerate(lines):
         if not DEVANAGARI_PUB_LINE_RE.search(line):
@@ -771,10 +930,10 @@ def _devanagari_publisher(text: str) -> str:
             if j < 0:
                 continue
             cand_line = lines[j]
-            if (DEVANAGARI_RE.search(cand_line) and len(cand_line.split()) <= 6
+            if (len(cand_line.split()) <= 6
                     and not DANDA_RE.search(cand_line)
                     and not _is_sentence_like(cand_line)
-                    and garble_score(cand_line) < 0.06
+                    and _devanagari_imprint_ok(cand_line)
                     and not DEVANAGARI_PUB_LINE_RE.search(cand_line)):
                 cand = DEVANAGARI_GENITIVE_SUFFIX_RE.sub("", cand_line).strip(" .,।॥")
                 cand = re.sub(r"^(?:स्वकीये|श्रीयुत|समस्त)\s+", "", cand)
@@ -782,8 +941,8 @@ def _devanagari_publisher(text: str) -> str:
                     return cand
         cand = DEVANAGARI_GENITIVE_SUFFIX_RE.sub("", line).strip(" .,।॥")
         cand = re.sub(r"^(?:स्वकीये|श्रीयुत)\s+", "", cand)
-        if (cand and DEVANAGARI_RE.search(cand) and len(cand.split()) <= 6
-                and garble_score(cand) < 0.06 and not _is_sentence_like(cand)):
+        if cand and len(cand.split()) <= 6 and not _is_sentence_like(cand) \
+                and _devanagari_imprint_ok(cand):
             return cand
     return ""
 
@@ -794,13 +953,33 @@ _SLIP_HEADER_PUBLISHER_RE = re.compile(
 )
 
 
+def _institutional_publisher(text: str) -> str:
+    """Institutional publishers stated without press/series keywords:
+    'Asiatic Society of Bengal.' / an 'Oriental Institute' line next to a city."""
+    m = _SOCIETY_PUB_RE.search(re.sub(r"[ \t]+", " ", text))
+    if m:
+        val = _clean_publisher(m.group(1))
+        if _valid_publisher(val) and not _is_sentence_like(val):
+            return val
+    m = _INSTITUTE_PUB_RE.search(text)
+    if m:
+        city = m.group(1) or m.group(3) or ""
+        val = m.group(2).title().replace("Of", "of") + (f", {city}" if city else "")
+        if _valid_publisher(val, allow_government=True):
+            return val
+    return ""
+
+
 def extract_publisher(text: str) -> str:
     collapsed = re.sub(r"[ \t]+", " ", text)
-    for pattern in _PUBLISHER_PATTERNS:
+    inst = _institutional_publisher(collapsed)
+    if inst:
+        return inst
+    for pattern, allow_government in _PUBLISHER_PATTERNS:
         m = re.search(pattern, collapsed)
         if m:
             val = _clean_publisher(m.group(1))
-            if _valid_publisher(val):
+            if _valid_publisher(val, allow_government=allow_government):
                 for bad, good in CITY_FIXES.items():
                     val = re.sub(rf"\b{bad}\b", good, val)
                 return val
@@ -824,13 +1003,42 @@ def extract_publisher(text: str) -> str:
     return ""
 
 
+_ERA_DIGIT = r"[\d०-९]"
+
+# Devanagari-era year statements are preserved verbatim (per the review
+# sheet: 'शके १८२६, संवत् १९६१', '१९९७ विक्रमी') instead of being converted.
+_ERA_PATTERNS = [
+    re.compile(r"(?:शक|शके|शुके|सके)[\s\u200b-\u200f]*[:\-]?[\s\u200b-\u200f]*" + _ERA_DIGIT + r"{3,4}"),
+    re.compile(r"(?:संवत्|संवद्|संवत|संवद|सं\.|वि\.?\s*सं\.?)[\s\u200b-\u200f]*" + _ERA_DIGIT + r"{3,4}"),
+    re.compile(_ERA_DIGIT + r"{3,4}[\s\u200b-\u200f]*विक्रमी"),
+    re.compile(r"विक्रम[\s\u200b-\u200f]*संवत्[\s\u200b-\u200f]*" + _ERA_DIGIT + r"{3,4}"),
+]
+
+
+def _era_year_snippets(text: str) -> list[str]:
+    out = []
+    for regex in _ERA_PATTERNS:
+        for m in regex.finditer(text):
+            snippet = re.sub(r"\s+", " ", m.group(0)).strip(" .,;:-")
+            digits = re.sub(r"[^\d]", "", snippet.translate(
+                str.maketrans("०१२३४५६७८९", "0123456789")))
+            # OCR noise: 'संवत् ९९६१' (9961) is impossible, drop the snippet
+            if not digits or not (1000 <= int(digits) <= 2100):
+                continue
+            if snippet and snippet not in out:
+                out.append(snippet)
+    return out
+
+
 def extract_year(text: str) -> tuple[str, str]:
-    """Return (year, note).  Handles CE years and Samvat/Shaka conversion."""
+    """Return (year, note).  CE years are returned as numbers; Devanagari-era
+    statements (Shaka/Samvat/Vikrami) are preserved as printed."""
+    snippets = _era_year_snippets(text)
+    if snippets:
+        return ", ".join(snippets[:2]), "era year kept as printed"
     dev = text.translate(str.maketrans("०१२३४५६७८९", "0123456789"))
     for regex, conv, label in (
         (SAMVAT_RE, -57, "Samvat"), (SHAKA_RE, +78, "Shaka"),
-        (re.compile(r"(?:संवत्|संवद्|संवत|संवद|सं\.|वि\.?\s*सं\.?)[\s\u200b-\u200f]*(\d{3,4})"), -57, "Samvat"),
-        (re.compile(r"(?:शक|शके|शुके|सके)[\s\u200b-\u200f]*[:\-]?[\s\u200b-\u200f]*(\d{3,4})"), +78, "Shaka"),
     ):
         m = regex.search(dev) or regex.search(text)
         if m:
@@ -845,6 +1053,8 @@ def extract_year(text: str) -> tuple[str, str]:
         y = int(m.group(1))
         if 1400 <= y <= 2035:
             return str(y), ""
+    # Lifespan/bequest ranges ('1880-1926') are not publication years
+    text = re.sub(r"\b\d{4}\s*[-\u2013\u2014]\s*\d{4}\b", " ", text)
     years = [int(y) for y in YEAR_RE.findall(text)]
     years = [y for y in years if 1400 <= y <= 2035]
     if years:

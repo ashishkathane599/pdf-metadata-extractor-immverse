@@ -51,11 +51,11 @@ def build_row(path: str, sr_no: int, langs: str, dpi: int, nas_prefix: str = "")
         p["ocr_text"] and not p["text"] for p in doc.pages) else "PDF"
 
     # ---------------------------------------------------------------- title
-    # BookID and title are taken from the filename and never overwritten by
-    # text found inside the PDF.
-    title = fields.normalize_title(fname["title"])
-    in_book_title = ""
-    title_source = "filename" if title else ""
+    # The title printed in the book (catalog slip first, then the title page)
+    # outranks the filename transliteration; the filename form is preserved in
+    # Remarks so nothing is lost.
+    fname_title = fields.normalize_title(fname["title"])
+    title, title_source = "", ""
 
     page_results = []
     for p in doc.pages:
@@ -90,34 +90,26 @@ def build_row(path: str, sr_no: int, langs: str, dpi: int, nas_prefix: str = "")
         if score > page_title_score:
             page_title, page_title_score, page_title_res = cand, score, res
 
-    if not title:
-        if slip.get("title"):
-            title = fields.normalize_title(slip["title"])
-            title_source = "slip"
-        elif page_title and len(page_title) >= 4:
-            title = page_title
-            title_source = "title page"
-    elif page_title and fields._clean_line(page_title).lower() != fields._clean_line(title).lower():
-        res = page_title_res
-        completed = fields.fuller_title(title, page_title) if res is not None else ""
-        if completed:
-            # Task 2: the filename title is sometimes a truncated form of the
-            # title printed in the book; keep the validated fuller form.
-            title = completed
-            remarks.append(f"Title completed from book: {completed}")
-        elif res is not None and (res["author"] or res["editor"]
-                                  or res["translator"] or res["alt_title"]):
-            remarks.append(f"Title in book: {page_title}")
+    slip_title = fields.normalize_title(slip["title"]) if slip.get("title") else ""
+    if slip_title and (fields._looks_like_title(slip_title)
+                       or fields.DEVANAGARI_RE.search(slip_title)):
+        title, title_source = slip_title, "slip"
+    elif page_title and len(page_title) >= 4:
+        title, title_source = page_title, "title page"
+    if not title and fname_title:
+        title, title_source = fname_title, "filename"
+    elif title and fname_title and title_source != "filename" \
+            and fields._clean_line(title).lower() != fields._clean_line(fname_title).lower():
+        remarks.append(f"Title from filename: {fname_title}")
 
     # --------------------------------------------------------------- author
-    # Priority: filename author (trusted) -> catalog slip -> inside the PDF.
-    # A missing author is left blank, never fabricated and never flagged.
-    author = (fields.normalize_author_phrase(fields._clean_line(fname["author"]))
-              if fname["author"] else "")
-    author_conf = 90 if author else 0
+    # Priority: catalog slip -> filename -> inside the PDF.  The slip is the
+    # book's own catalog data (often Devanagari, e.g. 'महादेवः' for filename
+    # 'Mahadeva').  A missing author is left blank, never fabricated and never
+    # flagged as an error.
     def _is_contributor(name: str) -> bool:
-        """Task 1 (red/orange): a slip or page 'author' that the book itself
-        presents as editor/translator is a contributor, never the author."""
+        """A name the book itself presents as editor/translator is a
+        contributor, never the in-book author."""
         if not name:
             return False
         key = fields._clean_line(name).strip(" .,").lower()
@@ -128,21 +120,34 @@ def build_row(path: str, sr_no: int, langs: str, dpi: int, nas_prefix: str = "")
                     return True
         return False
 
-    fname_author = author
-    if not author and slip.get("author"):
-        cand = fields.normalize_author_phrase(fields._clean_line(slip["author"]))
+    author, author_conf = "", 0
+    if slip.get("author"):
+        cand = fields._clean_author_name(
+            fields.normalize_author_phrase(fields._clean_line(slip["author"])))
         if cand and fields.is_plausible_author(cand):
-            if _is_contributor(cand):
-                remarks.append(f"slip name '{cand}' appears in the book as editor/translator; author left blank")
-            else:
-                author, author_conf = cand, 70
+            author, author_conf = cand, 70
+            if fname["author"] and fields._clean_line(cand).lower() != \
+                    fields._clean_line(fname["author"]).lower():
+                remarks.append(f"author from catalog slip (filename: {fname['author']})")
+
+    fname_author = ""
+    if not author and fname["author"]:
+        fname_author = fields._clean_author_name(
+            fields.normalize_author_phrase(fields._clean_line(fname["author"])))
+        if fname_author and fields.is_plausible_author(fname_author):
+            author, author_conf = fname_author, 90
+        else:
+            fname_author = ""
 
     # In-book author: the first clean title-page hit wins (title pages
-    # precede mid-book by-lines reached by the wider 15-page scope).
+    # precede mid-book by-lines reached by the wider 15-page scope); names
+    # the book presents as editor/translator are excluded.
     book_author = ""
     for res in page_results:
-        cand = fields.normalize_author_phrase(fields._clean_line(res["author"]).strip(" .,"))
-        if cand and fields.is_plausible_author(cand) and fields.author_confidence(cand) >= 60:
+        cand = fields._clean_author_name(
+            fields.normalize_author_phrase(fields._clean_line(res["author"]).strip(" .,")))
+        if cand and fields.is_plausible_author(cand) and fields.author_confidence(cand) >= 60 \
+                and not _is_contributor(cand):
             book_author = cand
             break
 
@@ -164,17 +169,59 @@ def build_row(path: str, sr_no: int, langs: str, dpi: int, nas_prefix: str = "")
         author, author_conf = book_author, fields.author_confidence(book_author)
 
     # ---------------------------------------------------------------- rest
-    # Publisher/year live on imprint pages: mine the first 5 pages first
-    # (their text is the pre-15-page-scope signal), then deeper scoped pages
-    # in order, trusting only cleanly-OCR'd ones — ad pages and prose
-    # mentions of 'Press' deeper in the book must not win.
-    front_numbers = {p["number"] for p in doc.pages[:5]}
+    # Publisher/year live on imprint pages: mine the first 5 pages one by one
+    # (long prose pages and low-confidence OCR excluded — historical mentions
+    # of years and presses in essays must not win), then deeper scoped pages
+    # in order, trusting only cleanly-OCR'd ones.
     front_text = "\n".join(
         chunk for p in doc.pages[:5]
         for chunk in [p["text"], p["ocr_text"]] if chunk
     )
-    publisher = fields.extract_publisher(front_text)
-    year, year_note = fields.extract_year(front_text)
+    publisher, year, year_note = "", "", ""
+    # Institutional publishers (Society of..., Oriental Institute) are rare and
+    # specific: check the whole front section before per-page patterns so a
+    # series/press line on an earlier page does not mask them.
+    publisher = fields._institutional_publisher(front_text)
+
+    def _dev_dominant(ptext: str) -> bool:
+        return len(fields.DEVANAGARI_RE.findall(ptext)) >= 100
+
+    for p in doc.pages[:5]:
+        if publisher and year:
+            break
+        ptext = "\n".join(chunk for chunk in [p["text"], p["ocr_text"]] if chunk)
+        if not ptext.strip() or text_sources.is_notice_page(ptext):
+            continue
+        # Long Devanagari pages still carry era statements (colophons); the
+        # prose guard is for Latin essays only.
+        if len(ptext) > 800 and not _dev_dominant(ptext):
+            continue
+        if p.get("ocr_conf") is not None and p["ocr_conf"] < 70 and not _dev_dominant(ptext):
+            continue
+        if not publisher and len(ptext) <= 800:
+            publisher = fields.extract_publisher(ptext)
+        if not year:
+            y, yn = fields.extract_year(ptext)
+            if y:
+                year, y_n = y, yn
+                year_note = year_note or yn
+    # Fallback over the front section, prose pages excluded (their historical
+    # year/press mentions are noise); years keep low-confidence Devanagari
+    # era statements, publishers additionally require clean OCR.
+    def _front_pages(need_conf: bool):
+        out = []
+        for p in doc.pages[:5]:
+            ptext = "\n".join(chunk for chunk in [p["text"], p["ocr_text"]] if chunk)
+            if (ptext.strip() and len(ptext) <= 800 and not text_sources.is_notice_page(ptext)
+                    and (not need_conf or p.get("ocr_conf") is None or p["ocr_conf"] >= 70)):
+                out.append(ptext)
+        return out
+
+    if not publisher:
+        publisher = fields.extract_publisher("\n".join(_front_pages(True)))
+    if not year:
+        year, year_note2 = fields.extract_year("\n".join(_front_pages(False)))
+        year_note = year_note or year_note2
     for p in doc.pages[5:]:
         if publisher and year:
             break
@@ -183,11 +230,11 @@ def build_row(path: str, sr_no: int, langs: str, dpi: int, nas_prefix: str = "")
             continue
         # Skip long prose pages: introductions mention years and presses
         # historically ('discovered in 1880'), never as imprint data.
-        if len(ptext) > 800:
+        if len(ptext) > 800 and not _dev_dominant(ptext):
             continue
-        if p.get("ocr_conf") is not None and p["ocr_conf"] < 70:
+        if p.get("ocr_conf") is not None and p["ocr_conf"] < 70 and not _dev_dominant(ptext):
             continue
-        if not publisher:
+        if not publisher and len(ptext) <= 800:
             publisher = fields.extract_publisher(ptext)
         if not year:
             year, year_note2 = fields.extract_year(ptext)
@@ -205,11 +252,36 @@ def build_row(path: str, sr_no: int, langs: str, dpi: int, nas_prefix: str = "")
                 path, page_number, dpi=max(dpi, 300), langs=langs)
             if retry_text:
                 retry_pages.append((retry_text, retry_conf))
-        merged = text + "\n" + "\n".join(
-            t for t, _ in retry_pages if not text_sources.is_notice_page(t))
-        publisher = publisher or fields.extract_publisher(merged)
+        # Publisher recovery needs clean OCR; year recovery keeps low-conf
+        # Devanagari pages (era statements) but drops long prose.
+        def _scoped(need_conf):
+            return "\n".join(
+                chunk for p in doc.pages
+                for chunk in [p["text"], p["ocr_text"]]
+                if chunk and len(chunk) <= 800 and not text_sources.is_notice_page(chunk)
+                and (not need_conf or p.get("ocr_conf") is None or p["ocr_conf"] >= 70))
+
+        def _scoped_year():
+            return "\n".join(
+                chunk for p in doc.pages
+                for chunk in [p["text"], p["ocr_text"]]
+                if chunk and (len(chunk) <= 800 or len(fields.DEVANAGARI_RE.findall(chunk)) >= 100)
+                and not text_sources.is_notice_page(chunk))
+        clean_scoped = _scoped(True)
+        clean_scoped_year = _scoped(False)
+
+        def _retry_text(need_conf):
+            return "\n".join(
+                t for t, c in retry_pages
+                if not text_sources.is_notice_page(t)
+                and (len(t) <= 800 or len(fields.DEVANAGARI_RE.findall(t)) >= 100)
+                and (not need_conf or c >= 70
+                     or len(fields.DEVANAGARI_RE.findall(t)) >= 100))
+        merged_pub = clean_scoped + "\n" + _retry_text(True)
+        merged_year = _scoped_year() + "\n" + _retry_text(False)
+        publisher = publisher or fields.extract_publisher(merged_pub)
         if not year:
-            year, year_note2 = fields.extract_year(merged)
+            year, year_note2 = fields.extract_year(merged_year)
             year_note = year_note or year_note2
         if not language:
             for retry_text, _ in retry_pages:
@@ -258,12 +330,17 @@ def build_row(path: str, sr_no: int, langs: str, dpi: int, nas_prefix: str = "")
                     remarks.append(f"author recovered from page {pn + 6} (extended OCR)")
                     break
         if not publisher or not year:
-            merged2 = text + "\n" + "\n".join(t for t, _ in retry_pages_2
-                                              if not text_sources.is_notice_page(t))
+            merged2_pub = clean_scoped + "\n" + "\n".join(
+                t for t, c in retry_pages_2
+                if not text_sources.is_notice_page(t) and len(t) <= 800 and c >= 70)
+            merged2_year = _scoped_year() + "\n" + "\n".join(
+                t for t, c in retry_pages_2
+                if not text_sources.is_notice_page(t)
+                and (len(t) <= 800 or len(fields.DEVANAGARI_RE.findall(t)) >= 100))
             if not publisher:
-                publisher = publisher or fields.extract_publisher(merged2)
+                publisher = publisher or fields.extract_publisher(merged2_pub)
             if not year:
-                year, year_note2 = fields.extract_year(merged2)
+                year, year_note2 = fields.extract_year(merged2_year)
                 year_note = year_note or year_note2
 
     for res in page_results:

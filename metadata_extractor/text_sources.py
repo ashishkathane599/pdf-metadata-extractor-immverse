@@ -30,7 +30,11 @@ _TESSDATA_DIR_OVERRIDE = ""
 _SAN_BEST_DIR = None
 _SAN_BEST_CHECKED = False
 DEVANAGARI_CHAR_RE = re.compile(r"[\u0900-\u097F]")
-SAN_TRAINEDDATA_URL = "https://github.com/tesseract-ocr/tessdata_best/raw/main/san.traineddata"
+SAN_TRAINEDDATA_URLS = (
+    "https://raw.githubusercontent.com/tesseract-ocr/tessdata_best/main/san.traineddata",
+    "https://github.com/tesseract-ocr/tessdata_best/raw/main/san.traineddata",
+    "https://cdn.statically.io/gh/tesseract-ocr/tessdata_best/main/san.traineddata",
+)
 
 
 def set_tesseract_path(path: str):
@@ -162,14 +166,62 @@ def sanskrit_tessdata_dir() -> str | None:
     try:
         target.mkdir(parents=True, exist_ok=True)
         print("Downloading high-quality Sanskrit OCR model (tessdata_best) ...", flush=True)
-        urllib.request.urlretrieve(SAN_TRAINEDDATA_URL, target / "san.traineddata")
+        _download_san_model(target / "san.traineddata")
         _SAN_BEST_DIR = str(target)
         print(f"  saved to {target}", flush=True)
     except Exception as exc:
-        print(f"  Sanskrit model download failed ({exc.__class__.__name__}); "
-              f"using the standard model", flush=True)
+        print("  Sanskrit model download failed "
+              f"({exc.__class__.__name__}: {exc}); using the standard model",
+              flush=True)
+        print("  Manual fix: download", flush=True)
+        print(f"    {SAN_TRAINEDDATA_URLS[0]}", flush=True)
+        print(f"  and save it as {target / 'san.traineddata'}", flush=True)
+        print("  (or pass --tessdata-dir pointing to a folder holding it)", flush=True)
         _SAN_BEST_DIR = None
     return _SAN_BEST_DIR
+
+
+def _download_san_model(dest: Path) -> None:
+    """Fetch san.traineddata with mirrors, retries and an SSL fallback.
+
+    urllib honours HTTP(S)_PROXY environment variables automatically; the
+    mirrors cover GitHub redirects (github.com/raw -> raw.githubusercontent)
+    and, as a last resort, a certificate-verification-disabled context for
+    machines whose corporate SSL inspection breaks the default opener.
+    """
+    import ssl
+    import time
+
+    tmp = dest.with_suffix(".part")
+    attempts: list[tuple[str, ssl.SSLContext | None]] = []
+    for url in SAN_TRAINEDDATA_URLS:
+        attempts.append((url, None))
+    for url in SAN_TRAINEDDATA_URLS:
+        attempts.append((url, ssl._create_unverified_context()))
+    last_exc: Exception | None = None
+    for url, ctx in attempts:
+        opener = urllib.request.build_opener(
+            urllib.request.HTTPSHandler(context=ctx))
+        for retry in range(2):
+            try:
+                with opener.open(url, timeout=60) as resp, open(tmp, "wb") as fh:
+                    while True:
+                        chunk = resp.read(1 << 20)
+                        if not chunk:
+                            break
+                        fh.write(chunk)
+                if tmp.stat().st_size < 1_000_000:
+                    raise ValueError("truncated download")
+                tmp.replace(dest)
+                if ctx is not None:
+                    print("  warning: certificate verification was disabled "
+                          "for this download", flush=True)
+                return
+            except Exception as exc:
+                last_exc = exc
+                if retry == 0:
+                    time.sleep(2)
+    raise last_exc  # type: ignore[misc]
 
 
 def _ocr_tsv(png_bytes: bytes, langs: str, tessdata_dir: str | None = None) -> tuple[str, float, int]:

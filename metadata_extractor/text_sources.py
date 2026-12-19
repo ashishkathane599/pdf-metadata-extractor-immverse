@@ -1,4 +1,4 @@
-"""Scoped page scanning: first 5 + last 2 pages only.
+"""Scoped page scanning: first 15 + last 2 pages.
 
 For every page in scope we collect:
   - embedded text (digital / hybrid PDFs)
@@ -191,8 +191,11 @@ class ScopedDoc:
 
 
 def scope_indexes(n_pages: int) -> list[int]:
-    head = list(range(min(5, n_pages)))
-    tail = list(range(max(5, n_pages - 2), n_pages)) if n_pages > 5 else []
+    """First 15 pages (blank gaps between front-matter pages often hide the
+    title page and imprint) + last 2 pages."""
+    head_limit = min(15, n_pages)
+    head = list(range(head_limit))
+    tail = list(range(max(head_limit, n_pages - 2), n_pages)) if n_pages > head_limit else []
     seen, out = set(), []
     for i in head + tail:
         if i not in seen:
@@ -232,37 +235,6 @@ def scan_pdf(path: str, langs: str = OCR_LANGS, dpi: int = OCR_DPI) -> ScopedDoc
                 "blank": blank,
                 "ink": ink,
             })
-
-        # Dynamic scope: books whose first 2-3 pages are blank must not lose
-        # the real title page.  When the leading scoped pages are all blank,
-        # extend the head forward until readable content appears (bounded),
-        # then let the normal OCR pass cover the extra pages too.
-        head = doc_info.pages[:5]
-        leading_blanks = 0
-        for entry in head:
-            if entry["blank"]:
-                leading_blanks += 1
-            else:
-                break
-        if leading_blanks >= 2 and doc.page_count > 5:
-            seen = {p["number"] for p in doc_info.pages}
-            good = 0
-            for idx in range(5, min(doc.page_count, 5 + 5)):
-                if idx in seen:
-                    continue
-                page = doc[idx]
-                text = (page.get_text() or "").strip()
-                ink = _ink_ratio_grayscale(doc, page)
-                blank = len(text) < 2 and ink < BLANK_INK_RATIO
-                doc_info.pages.append({
-                    "number": idx, "text": text, "ocr_text": "",
-                    "ocr_conf": None, "blank": blank, "ink": ink,
-                })
-                if blank:
-                    continue
-                good += 1
-                if good >= 2:
-                    break
 
         # Second pass: OCR pages whose *effective* text (minus repeated
         # watermark/stamp lines printed on many pages) is too thin.

@@ -55,14 +55,12 @@ python extract_metadata.py /data/eGangotri/sanskrit -o metadata.xlsx --langs san
 ## How extraction works
 
 1. **Scoped scan** (`text_sources.py`): opens each PDF, reads the embedded text
-   of the first 5 and last 2 pages, measures rendered ink to detect blank
-   pages reliably, and OCRs only pages whose *effective* text (minus repeated
-   watermark/stamp lines printed on many pages) is too thin. Tesseract TSV
-   line grouping preserves title-page layout. When the first scoped pages are
-   all blank, the head extends forward (up to 5 extra pages) until readable
-   content appears, so books that open with 2-3 blank/notice pages never lose
-   their real title page.
-   output preserves line layout and yields a per-page word confidence.
+   of the **first 15 and last 2 pages** (blank gaps between front-matter pages
+   often hide the title page and imprint), measures rendered ink to detect
+   blank pages reliably, and OCRs only pages whose *effective* text (minus
+   repeated watermark/stamp lines printed on many pages) is too thin.
+   Tesseract TSV line grouping preserves title-page layout and yields a
+   per-page word confidence.
 2. **Filename parsing** (`filename_parser.py`): every file starts with a
    numeric BookID followed by the book name; some files also carry the author
    after it, separated by `%` (`ID%Title%Author`) or a hyphen with an adjacent
@@ -74,8 +72,13 @@ python extract_metadata.py /data/eGangotri/sanskrit -o metadata.xlsx --langs san
    `Remarks` records `Title completed from book: …`. Any other differing
    in-book title is recorded in Remarks instead.
 3. **Field extraction** (`fields.py`):
-   - Author precedence: **filename author (trusted) -> catalog slip ->
-     inside the PDF**. Inside the PDF the author is looked for in these
+   - Author precedence: **filename author <-> in-book cross-check -> catalog
+     slip -> inside the PDF**. When the filename carries an author AND the
+     book yields one, the two are compared (`name_similarity`, tolerant of
+     OCR garble and word order): if they agree (ratio >= 0.55) the OCR'd
+     in-book form is used; if they disagree the filename form is kept and the
+     book hit is noted in Remarks. Without a filename author the book's
+     author is used. Inside the PDF the author is looked for in these
      layouts:
      - `<TITLE> / OF / <AUTHOR>` (standalone `OF` line — OCR variants like
        `oF`/`0F` included — or inline, either case: `<TITLE> OF <AUTHOR>`)
@@ -152,10 +155,13 @@ python extract_metadata.py /data/eGangotri/sanskrit -o metadata.xlsx --langs san
    word-count-weighted OCR confidence.
 
 4. **Field validation** (`validator.py`): every row is validated just before
-   export — author candidates are re-normalised and rejected if implausible,
+   export — author candidates are re-normalised (initials like `M.M. Ruchi
+   Datta` accepted) and rejected if implausible,
    equal to the title, or role text; publishers and years are sanity-checked;
    Language/Script/State can never end up blank. Failures blank the cell and
    record the reason in Remarks, so no messy or wrong data enters the sheet.
+   Fields with no data found in the book are written as `-` instead of empty
+   cells (Author, Publisher, Year of Publishing).
 5. **Blank Pages** (`text_sources.count_all_blank_pages`): counts blank pages
    across the **whole document** (not just the scanned scope), reported as
    `<blanks> of <total pages>`. Text-layer pages are checked cheaply; only

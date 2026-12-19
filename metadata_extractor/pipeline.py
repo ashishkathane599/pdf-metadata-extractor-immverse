@@ -67,6 +67,11 @@ def build_row(path: str, sr_no: int, langs: str, dpi: int, nas_prefix: str = "")
         gate = 60 if fields.DEVANAGARI_RE.search(page_text) else 55
         if p.get("ocr_conf") is not None and p["ocr_conf"] < gate:
             continue
+        # Title-page layouts only: long prose pages (essays, prefaces reached
+        # by the wider 15-page scope) are never title pages and their headings
+        # must not yield authors.
+        if len(page_text) > 800:
+            continue
         res = fields.extract_title_author_from_page(page_text)
         res["_conf"] = p["ocr_conf"]
         res["_page"] = p["number"]
@@ -123,6 +128,7 @@ def build_row(path: str, sr_no: int, langs: str, dpi: int, nas_prefix: str = "")
                     return True
         return False
 
+    fname_author = author
     if not author and slip.get("author"):
         cand = fields.normalize_author_phrase(fields._clean_line(slip["author"]))
         if cand and fields.is_plausible_author(cand):
@@ -130,17 +136,62 @@ def build_row(path: str, sr_no: int, langs: str, dpi: int, nas_prefix: str = "")
                 remarks.append(f"slip name '{cand}' appears in the book as editor/translator; author left blank")
             else:
                 author, author_conf = cand, 70
-    if not author:
-        for res in page_results:
-            cand = fields.normalize_author_phrase(fields._clean_line(res["author"]).strip(" .,"))
-            if cand and fields.is_plausible_author(cand):
-                c = fields.author_confidence(cand)
-                if c > author_conf:
-                    author, author_conf = cand, c
+
+    # In-book author: the first clean title-page hit wins (title pages
+    # precede mid-book by-lines reached by the wider 15-page scope).
+    book_author = ""
+    for res in page_results:
+        cand = fields.normalize_author_phrase(fields._clean_line(res["author"]).strip(" .,"))
+        if cand and fields.is_plausible_author(cand) and fields.author_confidence(cand) >= 60:
+            book_author = cand
+            break
+
+    if fname_author and book_author:
+        # Cross-check filename vs book: when both names agree (high
+        # similarity), the OCR'd in-book form is the verified author; when
+        # they disagree, the filename form is trusted and the book hit is
+        # treated as noise.
+        ratio = fields.name_similarity(fname_author, book_author)
+        if ratio >= 0.55:
+            author = book_author
+            if fields._clean_line(book_author).lower() != fields._clean_line(fname_author).lower():
+                remarks.append(
+                    f"author cross-checked with book: filename '{fname_author}' ~ book '{book_author}'")
+        else:
+            remarks.append(
+                f"book shows '{book_author}' but filename says '{fname_author}'; kept filename author")
+    elif not author and book_author:
+        author, author_conf = book_author, fields.author_confidence(book_author)
 
     # ---------------------------------------------------------------- rest
-    publisher = fields.extract_publisher(text)
-    year, year_note = fields.extract_year(text)
+    # Publisher/year live on imprint pages: mine the first 5 pages first
+    # (their text is the pre-15-page-scope signal), then deeper scoped pages
+    # in order, trusting only cleanly-OCR'd ones — ad pages and prose
+    # mentions of 'Press' deeper in the book must not win.
+    front_numbers = {p["number"] for p in doc.pages[:5]}
+    front_text = "\n".join(
+        chunk for p in doc.pages[:5]
+        for chunk in [p["text"], p["ocr_text"]] if chunk
+    )
+    publisher = fields.extract_publisher(front_text)
+    year, year_note = fields.extract_year(front_text)
+    for p in doc.pages[5:]:
+        if publisher and year:
+            break
+        ptext = "\n".join(chunk for chunk in [p["text"], p["ocr_text"]] if chunk)
+        if not ptext.strip() or text_sources.is_notice_page(ptext):
+            continue
+        # Skip long prose pages: introductions mention years and presses
+        # historically ('discovered in 1880'), never as imprint data.
+        if len(ptext) > 800:
+            continue
+        if p.get("ocr_conf") is not None and p["ocr_conf"] < 70:
+            continue
+        if not publisher:
+            publisher = fields.extract_publisher(ptext)
+        if not year:
+            year, year_note2 = fields.extract_year(ptext)
+            year_note = year_note or year_note2
     signal_text = text_sources.content_text(doc)
     script, language = fields.detect_script_and_language(signal_text, slip.get("language", ""))
 
@@ -185,22 +236,35 @@ def build_row(path: str, sr_no: int, langs: str, dpi: int, nas_prefix: str = "")
 
     # Pages 6-10: some books carry 2-3 leading blank/notice pages, so the real
     # title page sits just outside the 5-page head; OCR it before giving up.
-    if not author and doc.n_pages and not doc.error and doc.n_pages > 5:
+    # The higher-quality text also feeds publisher/year recovery.
+    if (not author or not publisher or not year) and doc.n_pages and not doc.error and doc.n_pages > 5:
+        retry_pages_2 = []
         for page_number in range(5, min(10, doc.n_pages)):
             retry_text, retry_conf, _ = text_sources.ocr_page_at(
                 path, page_number, dpi=max(dpi, 300), langs=langs)
             if not retry_text or text_sources.is_notice_page(retry_text):
                 continue
-            gate = 60 if fields.DEVANAGARI_RE.search(retry_text) else 45
-            if retry_conf < gate:
-                continue
-            res = fields.extract_title_author_from_page(retry_text)
-            cand = fields.normalize_author_phrase(fields._clean_line(res["author"]).strip(" .,"))
-            if cand and fields.is_plausible_author(cand):
-                author = cand
-                author_conf = max(author_conf, fields.author_confidence(cand) - 10)
-                remarks.append(f"author recovered from page {page_number + 1} (extended OCR)")
-                break
+            retry_pages_2.append((retry_text, retry_conf))
+        if not author:
+            for pn, (retry_text, retry_conf) in enumerate(retry_pages_2):
+                gate = 60 if fields.DEVANAGARI_RE.search(retry_text) else 45
+                if retry_conf < gate:
+                    continue
+                res = fields.extract_title_author_from_page(retry_text)
+                cand = fields.normalize_author_phrase(fields._clean_line(res["author"]).strip(" .,"))
+                if cand and fields.is_plausible_author(cand):
+                    author = cand
+                    author_conf = max(author_conf, fields.author_confidence(cand) - 10)
+                    remarks.append(f"author recovered from page {pn + 6} (extended OCR)")
+                    break
+        if not publisher or not year:
+            merged2 = text + "\n" + "\n".join(t for t, _ in retry_pages_2
+                                              if not text_sources.is_notice_page(t))
+            if not publisher:
+                publisher = publisher or fields.extract_publisher(merged2)
+            if not year:
+                year, year_note2 = fields.extract_year(merged2)
+                year_note = year_note or year_note2
 
     for res in page_results:
         if res["editor"]:
@@ -309,6 +373,10 @@ def build_row(path: str, sr_no: int, langs: str, dpi: int, nas_prefix: str = "")
         row["Remarks"] = "; ".join([r for r in [row.get("Remarks", ""), *fixes] if r])
         row["_reason"] = "; ".join([r for r in [row.get("_reason", ""), *fixes] if r])
         row["_review"] = True
+    # No data found in the book: write '-' instead of an empty cell.
+    for col in ("Name of the Author", "Publisher", "Year of Publishing"):
+        if not row.get(col):
+            row[col] = "-"
     if nas_prefix:
         row["NAS link"] = nas_prefix.rstrip("/") + "/" + os.path.relpath(path)
     return row

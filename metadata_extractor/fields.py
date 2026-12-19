@@ -159,7 +159,23 @@ def normalize_author_phrase(text: str) -> str:
         return ""
     if CATALOG_PREFIX_RE.match(t):
         return ""
+    # Work-title fragments ('THE PHILOSOPHY', 'THE S'ATAKAS') are not persons
+    if re.match(r"^the\s+\S", t, re.IGNORECASE):
+        return ""
     return t
+
+
+def name_similarity(a: str, b: str) -> float:
+    """Similarity between two person-name spellings (0-1), tolerant of OCR
+    garble and word order: max of sequence ratio and token overlap."""
+    norm = lambda s: re.sub(r"\s+", " ", (s or "").lower()).strip(" .,")
+    a_tokens = set(re.findall(r"[a-z\u0900-\u097F]+", norm(a)))
+    b_tokens = set(re.findall(r"[a-z\u0900-\u097F]+", norm(b)))
+    if not a_tokens or not b_tokens:
+        return 0.0
+    jaccard = len(a_tokens & b_tokens) / len(a_tokens | b_tokens)
+    seq = SequenceMatcher(None, norm(a), norm(b)).ratio()
+    return max(jaccard, seq)
 
 
 def fuller_title(filename_title: str, inbook_title: str) -> str:
@@ -256,8 +272,6 @@ def is_plausible_author(text: str) -> bool:
         return False
     if t[0].isascii() and t[0].islower():
         return False
-    if re.search(r"\.\s+\w", t):
-        return False
     if DEVANAGARI_GARBLED_RE.search(t):
         return False
     if ROLE_RE.search(t):
@@ -290,6 +304,11 @@ def is_plausible_author(text: str) -> bool:
         return False
     if re.search(r"\d", stripped):
         return False
+    # Sentence check must tolerate personal initials ('M.M. Ruchi Datta'):
+    # strip single-letter initials before looking for mid-sentence periods.
+    no_initials = re.sub(r"\b[A-Z]\.", "", t)
+    if re.search(r"\.\s+\w", no_initials):
+        return False
     if re.search(r"[:()\[\]{}]", stripped):
         return False
     if re.search(r"\bby\b", stripped, re.IGNORECASE):
@@ -300,6 +319,9 @@ def is_plausible_author(text: str) -> bool:
         return False
     if (CATEGORY_SUFFIX_RE.search(t) and not DEVANAGARI_RE.search(t)
             and len(stripped.split()) <= 4):
+        return False
+    # Printer/publisher firms are never authors
+    if re.search(r"&\s*(?:CO|SONS|COMPANY|BROS)\b", stripped, re.IGNORECASE):
         return False
     if garble_score(t) > 0.04:
         return False
@@ -461,6 +483,12 @@ def extract_title_author_from_page(page_text: str) -> dict:
 
         poss_line = POSSESSIVE_LINE_RE.match(line)
         poss_inline = POSSESSIVE_INLINE_RE.match(line)
+        # Imprint lines ("GAEKWAD'S ORIENTAL SERIES") are publishers, and
+        # their possessive must never become the author.
+        if poss_line and IMPRINT_RE.search(line):
+            poss_line = None
+        if poss_inline and IMPRINT_RE.search(line):
+            poss_inline = None
         if poss_inline and not _is_sentence_like(line):
             cand = _clean_author_name(poss_inline.group(1))
             if is_plausible_author(cand):
@@ -651,10 +679,16 @@ CITY_FIXES = {
 _PUBLISHER_PATTERNS = [
     # Capitalised series / press lines
     r"(?:^|\n)\s*([A-Z][A-Z''&\.\- ]{2,50}(?:SERIES|PRESS))\s*(?:\n|$)",
+    # 'PUBLISHED BY\nPANDURANG JAWAJI,' — publisher named on the next line
+    r"(?is)\bpublished\s+by\s*\n\s*([A-Z][^\n]{2,60}?)[,.;\n]",
     r"\bMESSRS\.?\s+([A-Z][\w''&\.\- ]{2,50})",
-    r"[Pp]rinted\s+by\s+[^,\n]+,\s+at\s+(?:the\s+)?([A-Z][\w''&\.\' ]{2,50}?\s*Press)",
-    # 'Printed at the "Shri Venkateshwar" Steam Press, Bombay'
-    r'[Pp]rinted at the ["\u201c\u2018\']?([A-Z][\w\'\u2019&\.\- ]{2,50}?)'
+    # 'PRINTED BY E. KEYS, AT THE GOVERNMENT PRESS.' (any case)
+    r"(?i)printed\s+by\s+[^,\n]+,\s+at\s+(?:the\s+)?([A-Z][\w''&\.\' ]{2,50}?\s*pr[oe]ss)",
+    # 'PRINTED AT THE EDUCATION SOCIETY'S PRESS, CALCUTTA.' — press word kept
+    # in the value; 'printed' tolerated missing/garbled ('ED AT THE ... PRESS')
+    r"(?i)(?:printed\s+)?at\s+the\s*([A-Z][\w'\u2019&\.\- ]{2,50}?\s*pr[oe]ss)\b",
+    # 'Printed at the "Shri Venkateshwar" Steam Press, Bombay' (quoted name)
+    r'[Pp]rinted\s+at\s+the\s*["\u201c\u2018\']?([A-Z][\w\'\u2019&\.\- ]{2,50}?)'
     r'["\u201d\u2019]?\s+(?:Steam\s+)?[Pp]r[oe]ss\b',
     # '... by X at the Vidya Vilas Press, Benares' (comma optional after 'by X')
     r"\bat\s+the\s+([A-Z][\w''&\.\- ]{2,40}?\s+[Pp]r[oe]ss)\b",
@@ -668,15 +702,32 @@ _PUBLISHER_PATTERNS = [
     r"\b[Pp]ublished\s+by\s+([A-Z][\w''&\.\- ]{2,50})",
 ]
 
+# 'Government' alone is legitimate inside imprint values such as 'TRAVANCORE
+# GOVERNMENT PRESS' / 'AT THE GOVERNMENT PRESS'; only royal/government
+# patronage prose is rejected.
 _PUBLISHER_REJECT_RE = re.compile(
-    r"\b(?:His|Her)\s+Highness\b|\bMaharaja\b|\bGovernment\b", re.IGNORECASE
+    r"\b(?:His|Her)\s+Highness\b|\bMaharaja\b", re.IGNORECASE
+)
+_GOVERNMENT_REJECT_RE = re.compile(r"\bGovernment\b")
+# Advertisement/catalog headers ('WORKS IN THE PRESS', 'BOOKS ...') and other
+# non-imprint lines that merely contain the word Press/Series.
+_PUBLISHER_NOISE_START_RE = re.compile(
+    r"^\s*(?:WORKS|BOOKS|CATALOGUE|CATALOG|LIST|PRICE|CONTENTS|INDEX|VOL|"
+    r"PAGES?|EDITION|JOURNAL|REPORT|ADMINISTRATION|REPORT)\b",
+    re.IGNORECASE,
 )
 
 
 def _valid_publisher(val: str) -> bool:
-    if len(val) < 4 or _is_sentence_like(val):
+    if len(val) < 5 or _is_sentence_like(val):
+        return False
+    if re.match(r"^\d", val):
         return False
     if _PUBLISHER_REJECT_RE.search(val):
+        return False
+    if _PUBLISHER_NOISE_START_RE.match(val):
+        return False
+    if _GOVERNMENT_REJECT_RE.search(val) and "press" not in val.lower():
         return False
     return True
 
@@ -687,6 +738,9 @@ _TRAILING_STOP = re.compile(
 
 def _clean_publisher(val: str) -> str:
     val = re.sub(r"\s+", " ", val).strip(" .,;:-|")
+    # 'PRINTED AT THE TRAVANCORE GOVERNMENT PRESS' -> 'TRAVANCORE GOVERNMENT PRESS'
+    val = re.sub(r"^\s*printed\s+at\s+the\s+", "", val, flags=re.IGNORECASE)
+    val = re.sub(r"^\s*printed\s+and\s+published\s+(?:at|by)\s+the\s+", "", val, flags=re.IGNORECASE)
     while True:
         trimmed = _TRAILING_STOP.sub("", val).strip()
         if trimmed == val or not trimmed:
@@ -728,7 +782,8 @@ def _devanagari_publisher(text: str) -> str:
                     return cand
         cand = DEVANAGARI_GENITIVE_SUFFIX_RE.sub("", line).strip(" .,।॥")
         cand = re.sub(r"^(?:स्वकीये|श्रीयुत)\s+", "", cand)
-        if cand and DEVANAGARI_RE.search(cand):
+        if (cand and DEVANAGARI_RE.search(cand) and len(cand.split()) <= 6
+                and garble_score(cand) < 0.06 and not _is_sentence_like(cand)):
             return cand
     return ""
 
@@ -756,7 +811,9 @@ def extract_publisher(text: str) -> str:
         if re.search(r"\bMESSRS\b", line, re.IGNORECASE):
             return re.sub(r"^.*?\bMESSRS\.?\s*", "", line, flags=re.IGNORECASE).strip(" .,") or line
         if re.search(r"\b[A-Z]+\s+(UNIVERSITY\s+)?PRESS\b", line):
-            return line.strip(" .,")
+            val = _clean_publisher(line.strip(" .,"))
+            if val and _valid_publisher(val):
+                return val
     val = _devanagari_publisher(text)
     if val and _valid_publisher(val):
         return val

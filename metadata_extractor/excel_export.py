@@ -48,13 +48,17 @@ def export(rows: list[dict], out_path: str):
     review_rows = [r for r in rows if r.get("_review")]
     ws2 = wb.create_sheet("Needs Review")
     extra = ["Reason for Review", "Missing Fields", "Confidence"]
+    # The pipeline stores the diagnostics under internal keys; map them to
+    # the column names the sheet header promises.
+    extra_keys = {"Reason for Review": "_reason", "Missing Fields": "_missing",
+                  "Confidence": "_confidence"}
     ws2.append(COLUMNS + extra)
     for cell in ws2[1]:
         cell.fill = PatternFill("solid", fgColor="C00000")
         cell.font = HEADER_FONT
         cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
     for row in review_rows:
-        ws2.append([row.get(c, "") for c in COLUMNS + extra])
+        ws2.append([row.get(extra_keys.get(c, c), "") for c in COLUMNS + extra])
     ws2.freeze_panes = "A2"
     if ws2.max_row >= 2:
         ws2.auto_filter.ref = f"A1:{get_column_letter(len(COLUMNS) + len(extra))}{ws2.max_row}"

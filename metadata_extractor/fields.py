@@ -347,6 +347,16 @@ def is_plausible_author(text: str) -> bool:
     if alpha_tokens and len(alpha_tokens) >= 2 and all(
             w in STOPWORDS or w in ABSTRACT_NOUNS for w in alpha_tokens):
         return False
+    # Case-erratic OCR junk like 'ORIENTA WoRK' ('Collection of Oriental Work'):
+    # a word that is neither all-caps nor title-case yet carries 2+ capitals
+    # mid-word.  Mc/Mac/O' names ('McDonald') are title-case in practice but
+    # str.istitle() says False, so they are exempted explicitly.
+    for token in re.findall(r"[A-Za-z']+", stripped):
+        if re.match(r"^(?:M['cC]|Mac|Mc|O')", token):
+            continue
+        if (len(token) > 2 and not token.isupper() and not token.istitle()
+                and sum(1 for ch in token if ch.isupper()) >= 2):
+            return False
     m = CATALOG_INVERTED_RE.match(stripped)
     if m and len(m.group(1).split()) <= 1:
         tail = m.group(2)

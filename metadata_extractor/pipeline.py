@@ -299,7 +299,8 @@ def build_row(path: str, sr_no: int, langs: str, dpi: int, nas_prefix: str = "")
                 if retry_conf < gate:
                     continue
                 res = fields.extract_title_author_from_page(retry_text)
-                cand = fields._clean_line(res["author"]).strip(" .,")
+                cand = fields._clean_author_name(
+                    fields._clean_line(res["author"]).strip(" .,"))
                 if cand and fields.is_plausible_author(cand):
                     author = cand
                     author_conf = max(author_conf, fields.author_confidence(cand) - 10)
@@ -323,7 +324,8 @@ def build_row(path: str, sr_no: int, langs: str, dpi: int, nas_prefix: str = "")
                 if retry_conf < gate:
                     continue
                 res = fields.extract_title_author_from_page(retry_text)
-                cand = fields.normalize_author_phrase(fields._clean_line(res["author"]).strip(" .,"))
+                cand = fields.normalize_author_phrase(fields._clean_author_name(
+                    fields._clean_line(res["author"]).strip(" .,")))
                 if cand and fields.is_plausible_author(cand):
                     author = cand
                     author_conf = max(author_conf, fields.author_confidence(cand) - 10)

@@ -446,6 +446,12 @@ def _looks_like_title(text: str) -> bool:
         return False
     if t.upper() in {"THE", "A", "AN", "BY", "OF", "OR", "TO"}:
         return False
+    # A lone institutional noun is a stamp/heading remnant, never a title
+    t_words = t.rstrip(" .,").split()
+    if len(t_words) == 1 and t_words[0].lower() in {
+            "college", "library", "institute", "university", "mission",
+            "society", "school", "museum", "press", "depot"}:
+        return False
     first = t[0]
     if first.isascii() and first.islower():
         return False
@@ -845,7 +851,7 @@ _PUBLISHER_PATTERNS = [
     (r"(?i)(?:printed\s+)?at\s+the\s*([A-Z][\w'\u2019&\.\- ]{2,50}?\s*pr[oe]ss)\b", False),
     # 'Printed at the "Shri Venkateshwar" Steam Press, Bombay' (quoted name;
     # 'atthe' and 'Pross' OCR garble tolerated), press kept in the value
-    (r'[Pp]rinted\s+at\s*(?:the)?\s*["\u201c\u2018\']?([A-Z][\w\'\u2019&\.\- ]{2,60}?'
+    (r'(?i)[Pp]rinted\s+at\s*(?:the)?\s*["\u201c\u2018\']?([A-Z][\w\'\u2019&\.\- ]{2,60}?'
      r'["\u201d\u2019]?\s*(?:Steam\s+)?[Pp]r[oe]ss)\b', False),
     # '... by X at the Vidya Vilas Press, Benares' (comma optional after 'by X')
     (r"\bat\s+the\s+([A-Z][\w''&\.\- ]{2,40}?\s+[Pp]r[oe]ss)\b", False),
@@ -987,11 +993,18 @@ _SLIP_HEADER_PUBLISHER_RE = re.compile(
 def _institutional_publisher(text: str) -> str:
     """Institutional publishers stated without press/series keywords:
     'Asiatic Society of Bengal.' / an 'Oriental Institute' line next to a city."""
-    m = _SOCIETY_PUB_RE.search(re.sub(r"[ \t]+", " ", text))
+    collapsed = re.sub(r"[ \t]+", " ", text)
+    m = _SOCIETY_PUB_RE.search(collapsed)
     if m:
-        val = _clean_publisher(m.group(1))
-        if _valid_publisher(val) and not _is_sentence_like(val):
-            return val
+        # Dedication pages list the honouree's memberships ('...and of the
+        # Asiatic Society of Italy: Corresponding Member...') — a Society
+        # named near member/fellow wording is a person's affiliation, never
+        # the imprint.
+        window = collapsed[max(0, m.start() - 120): m.end() + 80].lower()
+        if not re.search(r"\b(?:member|fellow|honorary|corresponding)\b", window):
+            val = _clean_publisher(m.group(1))
+            if _valid_publisher(val) and not _is_sentence_like(val):
+                return val
     m = _INSTITUTE_PUB_RE.search(text)
     if m:
         city = m.group(1) or m.group(3) or ""
@@ -999,6 +1012,20 @@ def _institutional_publisher(text: str) -> str:
         if _valid_publisher(val, allow_government=True):
             return val
     return ""
+
+
+_IMPRINT_KEYWORD_RE = re.compile(
+    r"press|\u092a\u094d\u0930\u0947\u0938|\u092f\u0928\u094d\u0924\u094d\u0930\u093e\u0932\u092f|"
+    r"\u092e\u0941\u0926\u094d\u0930\u093e\u0932\u092f|department|institute|society|"
+    r"government|depot|series|office",
+    re.IGNORECASE,
+)
+
+
+def publisher_has_imprint_keyword(val: str) -> bool:
+    """True when the value itself carries a press/institution keyword, so it
+    can be trusted even from a low-confidence OCR page."""
+    return bool(_IMPRINT_KEYWORD_RE.search(val or ""))
 
 
 def extract_publisher(text: str) -> str:

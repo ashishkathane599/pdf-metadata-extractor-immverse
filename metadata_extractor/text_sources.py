@@ -377,9 +377,16 @@ def scan_pdf(path: str, langs: str = OCR_LANGS, dpi: int = OCR_DPI) -> ScopedDoc
 
 
 def full_text(doc_info: ScopedDoc) -> str:
-    """All text (embedded + OCR) from the scoped pages, for signal mining."""
+    """Text (embedded + OCR) from the scoped pages, for signal mining.
+
+    Notice pages (Google covers, library bookplates, dedications, publisher
+    catalogues) are excluded: their donor names, honourees and other books'
+    titles otherwise leak into the slip parser as book metadata."""
     chunks = []
     for p in doc_info.pages:
+        page_text = "\n".join(c for c in [p["text"], p["ocr_text"]] if c)
+        if not page_text.strip() or is_notice_page(page_text):
+            continue
         if p["text"]:
             chunks.append(p["text"])
         if p["ocr_text"]:
@@ -507,9 +514,28 @@ def is_notice_page(text: str) -> bool:
         "digital copy", "public domain", "non-commercial", "google-digitized",
         "terms of use", "should be returned", "date due", "library card",
         "borrower", "preserved for generations",
+        # Library bookplates / gift stamps ('THE BEQUEST OF E. B. Cowell',
+        # 'Presented by ...') carry donor and membership data, never book data
+        "bequest of", "presented by", "book card", "accession no",
+        "accession number",
+        # Series catalogue heading ('BOOKS OF THE ...')
+        "books of the",
+        # Dedication pages ('This work is dedicated to ...') name honourees
+        "work is dedicated",
     ]
+    # Garbled dedication header ('WEhis ENT ork is Wevicaten ...' for 'this
+    # work is dedicated'): 'is <garbled word ending -icaten>'
+    if re.search(r"\bis\s+\w{3,}icaten\b", low):
+        return True
     weak = ["copyright", "discoverable", "please do not remove", "removal"]
     if any(m in low for m in strong):
+        return True
+    # Publisher catalogue pages (series price lists: 'Post 8vo, pp. xii.—72,
+    # cloth, price 5s.' / 'out of stock') list OTHER books' metadata
+    catalog = ["price rs", "8vo", "cloth", "pp.", "out of stock",
+               "in preparation", "in the press", "post 8vo", "net",
+               "books of the"]
+    if sum(1 for m in catalog if m in low) >= 3:
         return True
     return sum(1 for m in weak if m in low) >= 2
 

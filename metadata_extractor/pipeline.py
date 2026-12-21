@@ -263,6 +263,35 @@ def build_row(path: str, sr_no: int, langs: str, dpi: int, nas_prefix: str = "")
     signal_text = text_sources.content_text(doc)
     script, language = fields.detect_script_and_language(signal_text, slip.get("language", ""))
 
+    if not publisher:
+        # Low-confidence pages (50-69) may still carry a clean imprint line —
+        # 'PRINTED AT THE "INDU-PRAKASH" PRESS.' OCRs at conf ~54.  Accept a
+        # value from such pages only when the value itself names a press or
+        # institution; catalogue/bookplate pages are already excluded above.
+        for p in doc.pages[:15]:
+            ptext = "\n".join(chunk for chunk in [p["text"], p["ocr_text"]] if chunk)
+            conf = p.get("ocr_conf")
+            if (not ptext.strip() or text_sources.is_notice_page(ptext)
+                    or (len(ptext) > 800 and not _dev_dominant(ptext))
+                    or conf is None or not (50 <= conf < 70)):
+                continue
+            val = fields.extract_publisher(ptext)
+            if val and fields.publisher_has_imprint_keyword(val):
+                publisher = val
+                break
+    if not publisher:
+        # Manuscript books repeat the publisher in the top running header of
+        # their content pages ('Department of Public Instruction, Bombay');
+        # mine those header lines when no imprint page exists.
+        header_lines = []
+        for p in doc.pages[5:15]:
+            chunk = p["text"] or p["ocr_text"]
+            if chunk and not text_sources.is_notice_page(chunk):
+                header_lines.extend(chunk.splitlines()[:2])
+        if header_lines:
+            val = fields.extract_publisher("\n".join(header_lines))
+            if val and fields._valid_publisher(val):
+                publisher = val
     # Adaptive re-pass: when key fields are still missing, re-OCR the first
     # pages at 300 dpi with a relaxed gate and merge the result — small or
     # degraded fonts often surface the data only on this pass.

@@ -17,6 +17,22 @@ COLUMNS = [
 ]
 
 
+def _title_similarity(a: str, b: str) -> float:
+    """0-1 similarity of two titles, ignoring case, punctuation and spacing.
+
+    Devanagari and Latin share no characters, so cross-script titles score
+    near zero and the in-book form is kept."""
+    import difflib
+
+    def norm(s: str) -> str:
+        return re.sub(r"[^a-z0-9\u0900-\u097F]+", "", s.lower())
+
+    na, nb = norm(a), norm(b)
+    if not na or not nb:
+        return 0.0
+    return difflib.SequenceMatcher(None, na, nb).ratio()
+
+
 def build_row(path: str, sr_no: int, langs: str, dpi: int, nas_prefix: str = "") -> dict:
     fname = filename_parser.parse_filename(path)
     doc = text_sources.scan_pdf(path, langs=langs, dpi=dpi)
@@ -94,13 +110,18 @@ def build_row(path: str, sr_no: int, langs: str, dpi: int, nas_prefix: str = "")
     if slip_title and (fields._looks_like_title(slip_title)
                        or fields.DEVANAGARI_RE.search(slip_title)):
         title, title_source = slip_title, "slip"
-    elif page_title and len(page_title) >= 4:
+    elif page_title and len(page_title) >= 4 and fields._looks_like_title(page_title):
         title, title_source = page_title, "title page"
     if not title and fname_title:
         title, title_source = fname_title, "filename"
-    elif title and fname_title and title_source != "filename" \
-            and fields._clean_line(title).lower() != fields._clean_line(fname_title).lower():
-        remarks.append(f"Title from filename: {fname_title}")
+    elif title and fname_title and title_source != "filename":
+        if _title_similarity(title, fname_title) >= 0.6:
+            # Same book, but the filename transliteration is the cleaner form
+            # (in-book OCR garbles); keep the in-book wording in Remarks.
+            remarks.append(f"Title in book: {title}")
+            title, title_source = fname_title, "filename"
+        elif fields._clean_line(title).lower() != fields._clean_line(fname_title).lower():
+            remarks.append(f"Title from filename: {fname_title}")
 
     # --------------------------------------------------------------- author
     # Priority: catalog slip -> filename -> inside the PDF.  The slip is the

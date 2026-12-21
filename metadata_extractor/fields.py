@@ -342,6 +342,12 @@ def is_plausible_author(text: str) -> bool:
     # 'Kumirila Bhatta, and the still moro' — a prose continuation, never a name
     if re.search(r",\s+and\b", stripped, re.IGNORECASE):
         return False
+    # 'Tirthavivecana-kanda is the ei...' — prose fragments, never names
+    if re.search(r"\b(?:is|are|was|were)\b", stripped, re.IGNORECASE):
+        return False
+    # 'Bas-Bareilly, North-West' — a place with a region tail, not a person
+    if re.search(r",\s*(?:North|South|East|West)\b", stripped, re.IGNORECASE):
+        return False
     # Dedication phrases: every word is a common/abstract word
     alpha_tokens = [w.lower() for w in re.findall(r"[A-Za-z]+", stripped)]
     if alpha_tokens and len(alpha_tokens) >= 2 and all(
@@ -409,7 +415,8 @@ TRAILING_STOP_RE = re.compile(r"\b(of|the|and|to|by|for|in|on|from|with)$", re.I
 
 def _looks_like_title(text: str) -> bool:
     t = _clean_line(text)
-    if not t or len(t) > 90 or len(t) < 3:
+    limit = 160 if len(DEVANAGARI_RE.findall(t)) > 10 else 90
+    if not t or len(t) > limit or len(t) < 3:
         return False
     if SLIP_LINE_RE.match(t) or LABEL_COLON_RE.match(t):
         return False
@@ -417,7 +424,13 @@ def _looks_like_title(text: str) -> bool:
         return False
     if DANDA_RE.search(t):
         return False
-    if len(DEVANAGARI_RE.findall(t)) > 0 and len(t.split()) > 6:
+    if DEVANAGARI_RE.search(t) and re.search(r"[A-Za-z]", t):
+        return False
+    # 'जयमङ्गखक्रोडपच्र.नतिनि्णीतिनाप्नीमिः' — a Latin period glued inside a
+    # Devanagari run is OCR junk, never title text
+    if re.search(r"[\u0900-\u097F]\s*\.\s*[\u0900-\u097F]", t):
+        return False
+    if len(DEVANAGARI_RE.findall(t)) > 0 and len(t.split()) > 12:
         return False
     if garble_score(t) > 0.04:
         return False
@@ -447,7 +460,10 @@ def _looks_like_title(text: str) -> bool:
     t_relaxed = t.replace(":", "-")
     t_relaxed = re.sub(r"\b(?:Vol|No|Pt|Part)s?\.\s*", "", t_relaxed, flags=re.IGNORECASE)
     t_relaxed = re.sub(r"\b[IVXLC]+\.\s+(?=[A-Z])", "", t_relaxed)
-    if is_plausible_author(t_relaxed) and len(t.split()) <= 6 and not _is_sentence_like(t):
+    if is_plausible_author(t_relaxed) and (len(t.split()) <= 6
+                                           or (DEVANAGARI_RE.search(t)
+                                               and len(t.split()) <= 12)) \
+            and not _is_sentence_like(t):
         return True
     return False
 
@@ -781,7 +797,9 @@ NOTICE_WORDS_RE = re.compile(
 )
 NON_TITLE_RE = re.compile(
     r"\b(barcode|ean|ucc|licensed|postage|pre-pay|post\b|posted|postal|"
-    r"professor|lecturer|fellow|principal|registrar|curator|secretary|bepartment)\b"
+    r"professor|lecturer|fellow|principal|registrar|curator|secretary|bepartment|"
+    r"contents|preface|index|introduction|abbreviations|high court|private limited|"
+    r"asiatic society|ramakrishna mission)\b"
     r"|^\s*with\s+"
     r"|^\s*\d[\d\s]*$"
     r"|^[A-Za-z]{1,5}[\s\d.=]+$"
@@ -902,6 +920,9 @@ def _clean_publisher(val: str) -> str:
         if trimmed == val or not trimmed:
             break
         val = trimmed
+    # 'Sri. S. GOPALAN. ए' — a Latin imprint never ends in Devanagari junk
+    if re.search(r"[A-Za-z]{3}", val) and re.search(r"[\u0900-\u097F]", val):
+        val = re.sub(r"[\u0900-\u097F][\u0900-\u097F\s.,]*$", "", val).strip(" .,;:-")
     return val
 
 

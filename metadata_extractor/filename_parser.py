@@ -25,6 +25,10 @@ _NOISE_SUFFIX = re.compile(
 def _clean(text: str) -> str:
     text = unquote(text)
     text = _NOISE_SUFFIX.sub("", text)
+    # '_20' / ' 20' leftovers of URL-encoded spaces ('A_20B', 'A%20B'):
+    # dropped before a letter/bracket, but ordinals ('20th') are kept
+    text = re.sub(r"(?:(?<=\s)|(?<=_))_?20(?!(?:th|st|nd|rd)\b)(?=\s*[A-Za-z&(])",
+                  " ", text)
     return re.sub(r"\s+", " ", text).strip(" -_.%|")
 
 

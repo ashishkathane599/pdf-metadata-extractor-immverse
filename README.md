@@ -70,12 +70,21 @@ python extract_metadata.py /data/eGangotri/sanskrit -o metadata.xlsx --langs san
    numeric BookID followed by the book name; some files also carry the author
    after it, separated by `%` (`ID%Title%Author`) or a hyphen with an adjacent
    space (`ID Title - Author`, `ID Title- Author`, `ID Title -Author`).
-   **BookID always comes from the filename.** For the title, the form printed
-   in the book wins (catalog-slip title first, then the title page — often
-   fuller than the filename transliteration, e.g. `KRTYAKALPATARU,
-   Vol. V. DANAKANDA` or Devanagari `श्रीमनुस्मृतिः`); the filename form is
-   preserved in Remarks as `Title from filename: …` and used as fallback when
-   nothing readable is found inside the PDF.
+   **BookID always comes from the filename.** For the title, the in-book form
+   (catalog-slip title first, then the title page) is compared with the
+   filename transliteration: when the two are **similar** (≥ 0.6 after
+   normalising case/punctuation), the **filename form wins** — it is the
+   cleaner of the two — and the in-book wording is preserved in Remarks as
+   `Title in book: …`. When they differ materially (e.g. a Devanagari
+   in-book title vs a Latin filename), the in-book title is kept and the
+   filename form is recorded as `Title from filename: …`. Filename-titled
+   fallback also applies when nothing readable is found inside the PDF, and
+   URL-encoded space artifacts (`_20` / `%20`) in filenames are cleaned.
+   Junk that only looks like a title — page headings (`CONTENTS`, `PREFACE`),
+   institutions (`Asiatic Society…`, `High Court…`, `Private Limited…`,
+   `Ramakrishna Mission`), Devanagari prose with Latin OCR tails, or a Latin
+   period glued inside Devanagari — is rejected, falling back to the
+   filename title.
 3. **Field extraction** (`fields.py`):
    - Author precedence: **catalog slip -> filename author <-> in-book
      cross-check -> inside the PDF**. The slip is the book's own catalog data

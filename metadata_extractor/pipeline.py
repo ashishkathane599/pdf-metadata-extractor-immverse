@@ -17,15 +17,34 @@ COLUMNS = [
 ]
 
 
+_DEV_TRANSLIT = str.maketrans({
+    "\u0905": "a", "\u0906": "aa", "\u0907": "i", "\u0908": "ii", "\u0909": "u",
+    "\u090a": "uu", "\u090f": "e", "\u0910": "ai", "\u0913": "o", "\u0914": "au",
+    "\u0902": "n", "\u0903": "h", "\u0915": "k", "\u0916": "kh", "\u0917": "g",
+    "\u0918": "gh", "\u0919": "ng", "\u091a": "ch", "\u091b": "chh", "\u091c": "j",
+    "\u091d": "jh", "\u091e": "ny", "\u091f": "t", "\u0920": "th", "\u0921": "d",
+    "\u0922": "dh", "\u0923": "n", "\u0924": "t", "\u0925": "th", "\u0926": "d",
+    "\u0927": "dh", "\u0928": "n", "\u092a": "p", "\u092b": "ph", "\u092c": "b",
+    "\u092d": "bh", "\u092e": "m", "\u092f": "y", "\u0930": "r", "\u0932": "l",
+    "\u0933": "l", "\u0935": "v", "\u0936": "sh", "\u0937": "sh", "\u0938": "s",
+    "\u0939": "h", "\u093e": "a", "\u093f": "i", "\u0940": "ii", "\u0941": "u",
+    "\u0942": "uu", "\u0943": "ri", "\u0947": "e", "\u0948": "ai", "\u094b": "o",
+    "\u094c": "au", "\u094d": "",
+})
+
+
 def _title_similarity(a: str, b: str) -> float:
     """0-1 similarity of two titles, ignoring case, punctuation and spacing.
 
-    Devanagari and Latin share no characters, so cross-script titles score
-    near zero and the in-book form is kept."""
+    Devanagari titles are transliterated first, so an in-book title whose
+    reading matches the filename transliteration still compares against it
+    (garbled OCR of the same book scores high, unrelated books low)."""
     import difflib
 
     def norm(s: str) -> str:
-        return re.sub(r"[^a-z0-9\u0900-\u097F]+", "", s.lower())
+        if re.search(r"[\u0900-\u097F]", s):
+            s = s.translate(_DEV_TRANSLIT)
+        return re.sub(r"[^a-z0-9]+", "", s.lower())
 
     na, nb = norm(a), norm(b)
     if not na or not nb:
@@ -107,8 +126,7 @@ def build_row(path: str, sr_no: int, langs: str, dpi: int, nas_prefix: str = "")
             page_title, page_title_score, page_title_res = cand, score, res
 
     slip_title = fields.normalize_title(slip["title"]) if slip.get("title") else ""
-    if slip_title and (fields._looks_like_title(slip_title)
-                       or fields.DEVANAGARI_RE.search(slip_title)):
+    if slip_title and fields._looks_like_title(slip_title):
         title, title_source = slip_title, "slip"
     elif page_title and len(page_title) >= 4 and fields._looks_like_title(page_title):
         title, title_source = page_title, "title page"

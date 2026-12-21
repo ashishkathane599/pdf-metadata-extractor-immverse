@@ -52,6 +52,26 @@ Example:
 python extract_metadata.py /data/eGangotri/sanskrit -o metadata.xlsx --langs san+eng --nas-prefix "//NAS/eGangotri"
 ```
 
+### Optional: neural Sanskrit OCR (Sansar OCR 2B)
+
+For the best Devanagari Sanskrit accuracy, add the **Sansar OCR 2B** model
+([MuseMesh/sansar-ocr-2b](https://huggingface.co/MuseMesh/sansar-ocr-2b)) — a
+2.2B-parameter vision-language model fine-tuned on printed Sanskrit book
+pages (median letter error rate ~1%, vs ~9% for the OCR layers of archive
+scans). It replaces the Tesseract reading on Devanagari pages only; Latin
+pages and all layout/pattern logic stay unchanged.
+
+```bash
+pip install "transformers>=5.18" torch torchvision pillow numpy accelerate
+python extract_metadata.py <folder> -o metadata.xlsx --sansar-ocr
+```
+
+- The model (~4.5 GB) downloads once, on first use, to the Hugging Face cache.
+- On a GPU it runs in seconds per page (bfloat16); on CPU it is slow (minutes
+  per page) — a warning is printed.
+- When the model or its dependencies are missing, the run silently continues
+  with Tesseract (plus the tessdata_best Sanskrit second pass) as before.
+
 ## How extraction works
 
 1. **Scoped scan** (`text_sources.py`): opens each PDF, reads the embedded text

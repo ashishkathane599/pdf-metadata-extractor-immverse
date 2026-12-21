@@ -443,10 +443,15 @@ def preprocess_png(png_bytes: bytes) -> bytes | None:
 
 
 def _sanskrit_refine(png_bytes: bytes, text: str, conf: float, words: int) -> tuple[str, float, int]:
-    """Second OCR pass with the high-quality Sanskrit model (tessdata_best),
-    applied ONLY to pages whose text contains Devanagari.  The better of the
-    two results (confidence x words, garble-penalised) is kept; silently
-    skipped when the model is unavailable."""
+    """Second OCR pass for Devanagari pages.  With --sansar-ocr the neural
+    Sansar OCR 2B model runs first; otherwise (or when it fails) the
+    high-quality tessdata_best Sanskrit model.  The better of the two results
+    (garble-penalised) is kept; silently skipped when no model is available."""
+    from . import sansar_ocr
+    if sansar_ocr.ENABLED and not sansar_ocr._FAILED:
+        got = sansar_ocr.refine(png_bytes, text, conf, words)
+        if got is not None:
+            return got
     best_dir = sanskrit_tessdata_dir()
     if not best_dir or not text or not DEVANAGARI_CHAR_RE.search(text):
         return text, conf, words

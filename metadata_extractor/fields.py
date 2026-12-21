@@ -43,7 +43,7 @@ def _fuzzy_role_tokens(line: str) -> str | None:
 
 
 ROLE_PREFIX_RE = re.compile(
-    r"^\s*(EDITED BY|TRANSLATED BY|ANNOTATED BY|REVISED BY|SUPERINTENDED BY|"
+    r"^\s*(EDITED(?:\s+BY)?|TRANSLATED(?:\s+BY)?|ANNOTATED(?:\s+BY)?|REVISED(?:\s+BY)?|SUPERINTENDED(?:\s+BY)?|"
     r"EDITOR[:.]?|TRANSLATOR[:.]?)\s*[:.]?\s*(.*)$",
     re.IGNORECASE,
 )
@@ -136,12 +136,13 @@ CATALOG_PREFIX_RE = re.compile(r"^\s*MSS\b", re.IGNORECASE)
 # printed under or beside the title on Devanagari title pages.
 DEVANAGARI_AUTHOR_PARTICIPLES = ("कृत", "विरचित", "प्रणीत", "रचित", "लिखित")
 DEVANAGARI_AUTHOR_RE = re.compile(
-    r"([\u0900-\u097F]{3,30})(?:कृत|विरचित|प्रणीत|रचित|लिखित)(?:ा|े|ाम्)?(?![\u0900-\u097F])"
+    r"([\u0900-\u097F][\u0900-\u097F ]{2,29}?)"
+    r"(?:विरचित|प्रणीत|लिखित|कृत|(?<!वि)रचित)(?:ा|े|ाम्)?(?![\u0900-\u097F])"
 )
 # Publisher markers inside Devanagari imprints: यन्त्रालय / यंत्रालय (press),
 # मुद्रालय, प्रेस, प्रकाशित (published), मुद्रित (printed), पता (address).
 DEVANAGARI_PUB_LINE_RE = re.compile(
-    r"(?:यन्त्रालय|यंत्रालय|यन्त्रालये|मुद्रालय|प्रेस|प्रकाशित|मुद्रित|प्रकाशक)"
+    r"(?:यन्त्रालय|यंत्रालय|यन्त्रालये|मुद्रालय|प्रेस|प्रकाशित|मुद्रित|प्रकाशक|कार्यालय|कायालय)"
 )
 DEVANAGARI_PATTA_RE = re.compile(r"^\s*पत्?त?ा?\s*[:\-\u2013]+\s*(.+)$")
 DEVANAGARI_GENITIVE_SUFFIX_RE = re.compile(
@@ -446,11 +447,36 @@ def _looks_like_title(text: str) -> bool:
         return False
     if t.upper() in {"THE", "A", "AN", "BY", "OF", "OR", "TO"}:
         return False
-    # A lone institutional noun is a stamp/heading remnant, never a title
+    # A lone garbled heading ('PEEFACE' for 'PREFACE') is never a title
+    import difflib
     t_words = t.rstrip(" .,").split()
+    if len(t_words) == 1 and len(t_words[0]) >= 5 and difflib.get_close_matches(
+            t_words[0].lower(),
+            ["preface", "contents", "introduction", "abbreviations", "foreword"],
+            n=1, cutoff=0.8):
+        return False
+    # Zero-width joiners/non-joiners inside Devanagari are OCR artefacts
+    if "\u200c" in t or "\u200d" in t:
+        return False
+    if DEVANAGARI_RE.search(t):
+        if t.rstrip().endswith("-"):
+            return False
+        if re.search(r"[\u0900-\u097F]-\s*[\u0900-\u097F]", t) and len(t.split()) > 4:
+            return False
+        if re.search(r"(?:निर्मित|विरचित|अनूदित|सम्पादित|परिष्कृत|प्रकाशित|रचित)[:ः]?", t):
+            return False
     if len(t_words) == 1 and t_words[0].lower() in {
             "college", "library", "institute", "university", "mission",
             "society", "school", "museum", "press", "depot"}:
+        return False
+    # Series/volume numbering alone ('NO. XIV.', 'Vol. VII.') is not a title
+    if re.fullmatch(r"(?i)(?:no|vol|pt|part|series|granthankah?|ग्रन्थाङ्कः?)\.?\s*"
+                    r"[\dIVXLCDM\u0966-\u096F]+\.?", t.rstrip(" .,")):
+        return False
+    # Devanagari label lines ('अनुवादकः—', 'प्रकाशकः', 'भूमिका लेखकः—')
+    # introduce translators/publishers — never a title
+    if re.match(r"^\s*(?:अनुवादक|भूमिका|प्रकाशक|मुद्रक|सम्पादक|लेखक|कर्त्ता|अध्यक्ष)"
+                r"[\u0900-\u097F]*\s*[:ः.\-–—]", t):
         return False
     first = t[0]
     if first.isascii() and first.islower():
@@ -532,6 +558,12 @@ def extract_title_author_from_page(page_text: str) -> dict:
     author_idx = None
     author_name_last_idx = None
     title_start_idx = None
+    # Lines right after a Devanagari label ('अनुवादकः—', 'भूमिका लेखकः—')
+    # are the translator/dedication names — never title candidates.
+    label_line_re = re.compile(
+        r"^\s*(?:अनुवादक|भूमिका|प्रकाशक|मुद्रक|सम्पादक|लेखक|कर्त्ता|अध्यक्ष)"
+        r"[\u0900-\u097F]*\s*[:ः.\-–—]")
+    skip_title = 0
     while i < len(lines):
         line = lines[i]
         upper = line.upper().strip(" .:;,")
@@ -680,7 +712,10 @@ def extract_title_author_from_page(page_text: str) -> dict:
             if dam:
                 cand = dam.group(1).strip("।॥.,-— ")
                 cand = re.sub(r"^श्री", "", cand)
-                if (cand and not DEVANAGARI_GARBLED_RE.search(cand)
+                # 'संस्कृत' ends in 'कृत' (composed) — a capture cut off by a
+                # trailing virama ('संस्') is a common noun, never a name
+                if (cand and not cand.endswith("्")
+                        and not DEVANAGARI_GARBLED_RE.search(cand)
                         and not _is_sentence_like(line) and garble_score(cand) < 0.04):
                     result["author"] = cand
                     author_idx = i
@@ -717,7 +752,11 @@ def extract_title_author_from_page(page_text: str) -> dict:
                 i += 1
                 continue
 
-        if not result["title"] and _looks_like_title(line) and not _is_sentence_like(line):
+        if (not result["title"] and _looks_like_title(line)
+                and not _is_sentence_like(line)
+                and not _is_imprint(line) and not PLACE_LINE_RE.match(line)
+                and not DEVANAGARI_PUB_LINE_RE.search(line)
+                and skip_title <= 0):
             words = line.split()
             person_like = (
                 is_plausible_author(line)
@@ -726,6 +765,10 @@ def extract_title_author_from_page(page_text: str) -> dict:
                 and not re.search(r"\b(?:AND|&|OF)\b", line, re.IGNORECASE)
             )
             title_lines.append((i, line, person_like))
+        if label_line_re.match(line):
+            skip_title = 2
+        elif skip_title > 0:
+            skip_title -= 1
         i += 1
 
     if not result["title"] and title_lines:
@@ -805,7 +848,7 @@ NON_TITLE_RE = re.compile(
     r"\b(barcode|ean|ucc|licensed|postage|pre-pay|post\b|posted|postal|"
     r"professor|lecturer|fellow|principal|registrar|curator|secretary|bepartment|"
     r"contents|preface|index|introduction|abbreviations|high court|private limited|"
-    r"asiatic society|ramakrishna mission)\b"
+    r"asiatic society|ramakrishna mission|\bedited\b|\beditor\b|\btranslated\b)\b"
     r"|^\s*with\s+"
     r"|^\s*\d[\d\s]*$"
     r"|^[A-Za-z]{1,5}[\s\d.=]+$"
@@ -841,6 +884,8 @@ _PUBLISHER_PATTERNS = [
     # Firm names: 'GOPAL NARAYAN & Co.,' (after a CITY: line or standalone)
     (r"(?:^|\n)\s*[A-Z][A-Za-z ]{2,15}:\s*\n\s*([A-Z][\w''&\.\- ]{2,40}?\s*&\s*(?:Co|SONS|COMPANY|BROS)\.?)[,.\n]", False),
     (r"(?:^|\n)\s*([A-Z][\w''&\.\- ]{2,40}?\s*&\s*(?:Co|SONS|COMPANY|BROS)\.?)[,.\n]", False),
+    # Bookseller imprints: 'Bombay: / SUNDER PANDURANG, / BOOKSELLER, / KALKADEVI ROAD.'
+    (r"(?:^|\n)\s*([A-Z][\w''&\.\- ]{2,40}?)[,.\n]+\s*BOOKSELLER\b", False),
     # Capitalised series / press lines
     (r"(?:^|\n)\s*([A-Z][A-Z''&\.\- ]{2,50}(?:SERIES|PRESS))\s*(?:\n|$)", False),
     (r"\bMESSRS\.?\s+([A-Z][\w''&\.\- ]{2,50})", False),
@@ -961,6 +1006,25 @@ def _devanagari_publisher(text: str) -> str:
                 return cand
     for idx, line in enumerate(lines):
         if not DEVANAGARI_PUB_LINE_RE.search(line):
+            continue
+        # 'प्रकाशकः—' / 'मुद्रकः' label lines: the publisher name FOLLOWS the
+        # label, so scan forward — the lines above are dedication/translator
+        # blocks that must never become the publisher.
+        if re.match(r"^\s*(?:प्रकाशक|मुद्रक)", line):
+            rest = re.sub(r"^\s*(?:प्रकाशक|मुद्रक)\s*[:.ः]?\s*[:\-–—]*\s*", "", line).strip(" .,।॥")
+            if rest and len(rest.split()) <= 6 and _devanagari_imprint_ok(rest):
+                return rest
+            for fwd in (1, 2):
+                j = idx + fwd
+                if j >= len(lines):
+                    continue
+                cand_line = lines[j]
+                if (cand_line and len(cand_line.split()) <= 6
+                        and not DANDA_RE.search(cand_line)
+                        and not _is_sentence_like(cand_line)
+                        and _devanagari_imprint_ok(cand_line)
+                        and not DEVANAGARI_PUB_LINE_RE.search(cand_line)):
+                    return cand_line.strip(" .,।॥")
             continue
         for back in (2, 1):
             j = idx - back

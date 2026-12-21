@@ -39,6 +39,13 @@ def main():
         text_sources.set_tesseract_path(args.tesseract_path)
     if args.tessdata_dir:
         text_sources.set_tessdata_dir(args.tessdata_dir)
+    if not text_sources.tesseract_cmd():
+        print("\n" + "=" * 72, flush=True)
+        print("WARNING: tesseract.exe was NOT found. Every PDF will be read from", flush=True)
+        print("its embedded text layer only — scanned books will yield almost nothing.", flush=True)
+        print("Fix: pass --tesseract-path \"C:\\Program Files\\Tesseract-OCR\"", flush=True)
+        print("(or the folder holding tesseract.exe), then run again.", flush=True)
+        print("=" * 72 + "\n", flush=True)
 
     out = args.output or os.path.join(
         os.path.dirname(os.path.abspath(args.input)) or ".",

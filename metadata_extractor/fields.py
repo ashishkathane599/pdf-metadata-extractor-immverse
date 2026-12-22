@@ -137,7 +137,7 @@ CATALOG_PREFIX_RE = re.compile(r"^\s*MSS\b", re.IGNORECASE)
 DEVANAGARI_AUTHOR_PARTICIPLES = ("कृत", "विरचित", "प्रणीत", "रचित", "लिखित")
 DEVANAGARI_AUTHOR_RE = re.compile(
     r"([\u0900-\u097F][\u0900-\u097F ]{2,29}?)"
-    r"(?:विरचित|प्रणीत|लिखित|कृत|(?<!वि)रचित)(?:ा|े|ाम्)?(?![\u0900-\u097F])"
+    r"(?:विरचित|प्रणीत|लिखित|कृत|(?<!वि)(?<!सु)रचित)(?:ा|े|ाम्)?(?![\u0900-\u097F])"
 )
 # Publisher markers inside Devanagari imprints: यन्त्रालय / यंत्रालय (press),
 # मुद्रालय, प्रेस, प्रकाशित (published), मुद्रित (printed), पता (address).
@@ -990,6 +990,14 @@ def _devanagari_imprint_ok(cand: str) -> bool:
     return dev >= max(3, int(len(cand.replace(" ", "")) * 0.6))
 
 
+# 'प्रकाशकः—' / 'अनुवादकः' / OCR garbles thereof — label lines introduce a
+# role, never carry the publisher name themselves
+_DEV_LABEL_LINE_RE = re.compile(
+    r"^\s*(?:प्रकाशक|प्रकारक|प्रकाटक|मुद्रक|मुाद्रक|अनुवादक|सम्पादक|लेखक|कर्त्ता|भूमिका)"
+    r"[\u0900-\u097F]*\s*[:ः.\-–—]"
+)
+
+
 def _devanagari_publisher(text: str) -> str:
     """Publisher from Devanagari imprint blocks.
 
@@ -997,22 +1005,38 @@ def _devanagari_publisher(text: str) -> str:
     स्टीम यन्त्रालये / उद्गयित्वा प्रकाशिता' -> 'क्षेमराज श्रीकृष्णदास';
     'पता:- खेमराज श्रीकृष्णदास' -> 'खेमराज श्रीकृष्णदास'.
     """
+    def pub_value_ok(cand: str) -> bool:
+        # OCR-garbled labels ('प्रकारकः—' for 'प्रकाशकः—') are labels, not
+        # names: never return a bare label word or a trailing-label remnant.
+        stripped = cand.strip(" .,।॥ः:—–-")
+        if not stripped or len(stripped) < 4:
+            return False
+        if _DEV_LABEL_LINE_RE.match(stripped):
+            return False
+        if re.fullmatch(r"(?:प्रकाशक|प्रकारक|प्रकाटक|मुद्रक|मुाद्रक|अनुवादक|सम्पादक|लेखक)"
+                        r"[\u0900-\u097F]{0,3}", stripped):
+            return False
+        return True
+
     lines = [_clean_line(l) for l in text.splitlines()]
     for line in lines:
         m = DEVANAGARI_PATTA_RE.match(line)
         if m:
             cand = m.group(1).strip(" .,।॥")
-            if _devanagari_imprint_ok(cand):
+            if _devanagari_imprint_ok(cand) and pub_value_ok(cand):
                 return cand
     for idx, line in enumerate(lines):
         if not DEVANAGARI_PUB_LINE_RE.search(line):
             continue
-        # 'प्रकाशकः—' / 'मुद्रकः' label lines: the publisher name FOLLOWS the
-        # label, so scan forward — the lines above are dedication/translator
-        # blocks that must never become the publisher.
-        if re.match(r"^\s*(?:प्रकाशक|मुद्रक)", line):
-            rest = re.sub(r"^\s*(?:प्रकाशक|मुद्रक)\s*[:.ः]?\s*[:\-–—]*\s*", "", line).strip(" .,।॥")
-            if rest and len(rest.split()) <= 6 and _devanagari_imprint_ok(rest):
+        # 'प्रकाशकः—' / 'मुद्रकः' label lines (also OCR garbles like
+        # 'प्रकारकः'): the publisher name FOLLOWS the label, so scan
+        # forward — the lines above are dedication/translator blocks that
+        # must never become the publisher.
+        if re.match(r"^\s*(?:प्रकाशक|प्रकारक|प्रकाटक|मुद्रक|मुाद्रक)", line):
+            rest = re.sub(r"^\s*(?:प्रकाशक|प्रकारक|प्रकाटक|मुद्रक|मुाद्रक)"
+                          r"\s*[:.ः]?\s*[:\-–—]*\s*", "", line).strip(" .,।॥")
+            if (rest and len(rest.split()) <= 6
+                    and _devanagari_imprint_ok(rest) and pub_value_ok(rest)):
                 return rest
             for fwd in (1, 2):
                 j = idx + fwd
@@ -1024,26 +1048,36 @@ def _devanagari_publisher(text: str) -> str:
                         and not _is_sentence_like(cand_line)
                         and _devanagari_imprint_ok(cand_line)
                         and not DEVANAGARI_PUB_LINE_RE.search(cand_line)):
-                    return cand_line.strip(" .,।॥")
+                    cand = cand_line.strip(" .,।॥")
+                    if pub_value_ok(cand):
+                        return cand
             continue
         for back in (2, 1):
             j = idx - back
             if j < 0:
                 continue
             cand_line = lines[j]
-            if (len(cand_line.split()) <= 6
+            # Colophon context ('...यन्त्रालये मुद्रयित्वा') puts place names
+            # and decree lines above the press line: reject single-word
+            # candidates that are long compound run-ons or carry a locative
+            # ending ('अनन्तशयने' = at Anantashayana).
+            words_c = cand_line.split()
+            if len(words_c) == 1 and (len(cand_line) > 14
+                                      or cand_line.endswith("े")):
+                continue
+            if (len(words_c) <= 6
                     and not DANDA_RE.search(cand_line)
                     and not _is_sentence_like(cand_line)
                     and _devanagari_imprint_ok(cand_line)
                     and not DEVANAGARI_PUB_LINE_RE.search(cand_line)):
                 cand = DEVANAGARI_GENITIVE_SUFFIX_RE.sub("", cand_line).strip(" .,।॥")
                 cand = re.sub(r"^(?:स्वकीये|श्रीयुत|समस्त)\s+", "", cand)
-                if cand:
+                if cand and pub_value_ok(cand):
                     return cand
         cand = DEVANAGARI_GENITIVE_SUFFIX_RE.sub("", line).strip(" .,।॥")
         cand = re.sub(r"^(?:स्वकीये|श्रीयुत)\s+", "", cand)
-        if cand and len(cand.split()) <= 6 and not _is_sentence_like(cand) \
-                and _devanagari_imprint_ok(cand):
+        if (cand and len(cand.split()) <= 6 and not _is_sentence_like(cand)
+                and _devanagari_imprint_ok(cand) and pub_value_ok(cand)):
             return cand
     return ""
 
@@ -1177,6 +1211,13 @@ def extract_year(text: str) -> tuple[str, str]:
             return str(y), ""
     # Lifespan/bequest ranges ('1880-1926') are not publication years
     text = re.sub(r"\b\d{4}\s*[-\u2013\u2014]\s*\d{4}\b", " ", text)
+    # 'Registered for Copyright under Act XXV. of 1867' — the statute year
+    # is not the publication year
+    text = "\n".join(
+        re.sub(r"\b\d{4}\b", " ", ln)
+        if re.search(r"\b(?:copyright|registered|act\s+[IVX]+)\b", ln, re.IGNORECASE)
+        else ln
+        for ln in text.splitlines())
     years = [int(y) for y in YEAR_RE.findall(text)]
     years = [y for y in years if 1400 <= y <= 2035]
     if years:

@@ -52,25 +52,49 @@ Example:
 python extract_metadata.py /data/eGangotri/sanskrit -o metadata.xlsx --langs san+eng --nas-prefix "//NAS/eGangotri"
 ```
 
-### Optional: neural Sanskrit OCR (Sansar OCR 2B)
+### Optional: neural OCR for Devanagari pages (--neural-ocr)
 
-For the best Devanagari Sanskrit accuracy, add the **Sansar OCR 2B** model
-([MuseMesh/sansar-ocr-2b](https://huggingface.co/MuseMesh/sansar-ocr-2b)) — a
-2.2B-parameter vision-language model fine-tuned on printed Sanskrit book
-pages (median letter error rate ~1%, vs ~9% for the OCR layers of archive
-scans). It replaces the Tesseract reading on Devanagari pages only; Latin
-pages and all layout/pattern logic stay unchanged.
+Tesseract's Sanskrit reading is the weak link on old scans. Three neural
+engines can replace it on Devanagari pages only (Latin pages and all
+layout/pattern logic stay unchanged); each falls back to the next, and to
+Tesseract, when unavailable:
+
+| engine | model | size | speed (CPU) | quality |
+|---|---|---|---|---|
+| `indra` | [one-code/indra-ocr](https://huggingface.co/one-code/indra-ocr) | ~114 MB, no PyTorch | ~1 s/page | good general Devanagari (not Sanskrit-tuned) |
+| `mitra` | [buddhist-nlp/mitra-sanskrit-ocr](https://huggingface.co/buddhist-nlp/mitra-sanskrit-ocr) | ~1.6 GB | minutes/page on CPU (llama.cpp), fast on GPU (vLLM) | best Sanskrit accuracy (~1.7% letter error) |
+| `sansar` | [MuseMesh/sansar-ocr-2b](https://huggingface.co/MuseMesh/sansar-ocr-2b) | ~4.5 GB | minutes/page on CPU, seconds on GPU | excellent, general Indic |
 
 ```bash
-pip install "transformers>=5.18" torch torchvision pillow numpy accelerate
+# recommended: fast, small, CPU-friendly
+pip install indra-ocr
+python extract_metadata.py <folder> -o metadata.xlsx --neural-ocr indra
+
+# best Sanskrit quality (GPU: serve with vLLM first)
+vllm serve buddhist-nlp/mitra-sanskrit-ocr --served-model-name datalab-to/surya-ocr-2 --trust-remote-code
+SURYA_INFERENCE_BACKEND=vllm SURYA_INFERENCE_URL=http://localhost:8000/v1 \
+  python extract_metadata.py <folder> -o metadata.xlsx --neural-ocr mitra
+
+# best Sanskrit quality on a CPU/Mac (llama.cpp GGUF build)
+pip install "surya-ocr==0.22.1"
+export SURYA_GGUF_REPO=buddhist-nlp/mitra-sanskrit-ocr-gguf
+export SURYA_GGUF_MODEL_FILE=mitra-sanskrit-ocr.gguf
+export SURYA_GGUF_MMPROJ_FILE=mitra-sanskrit-mmproj.gguf
+export LLAMA_CPP_EXTRA_ARGS="--image-max-tokens 6144"
+python extract_metadata.py <folder> -o metadata.xlsx --neural-ocr mitra
+
+# auto = indra, then mitra, then sansar (first that loads wins)
+python extract_metadata.py <folder> -o metadata.xlsx --neural-ocr auto
+
+# legacy flag, same as --neural-ocr sansar
 python extract_metadata.py <folder> -o metadata.xlsx --sansar-ocr
 ```
 
-- The model (~4.5 GB) downloads once, on first use, to the Hugging Face cache.
-- On a GPU it runs in seconds per page (bfloat16); on CPU it is slow (minutes
-  per page) — a warning is printed.
-- When the model or its dependencies are missing, the run silently continues
-  with Tesseract (plus the tessdata_best Sanskrit second pass) as before.
+- Engines download their models on first use and cache them.
+- When an engine or its dependencies are missing, the run silently
+  continues with Tesseract (plus the tessdata_best Sanskrit second pass).
+- The neural reading replaces Tesseract's only when it is cleaner
+  (garble-scored), so a bad neural page never degrades a good result.
 
 ## How extraction works
 

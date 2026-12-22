@@ -28,11 +28,18 @@ def main():
     ap.add_argument("--tessdata-dir", default="", dest="tessdata_dir",
                     help="Folder containing the high-quality Sanskrit san.traineddata "
                          "(tessdata_best); auto-downloaded on first Devanagari page if omitted")
+    ap.add_argument("--neural-ocr", default="off", dest="neural_ocr",
+                    choices=["off", "auto", "indra", "mitra", "sansar"],
+                    help="Neural OCR engine for Devanagari pages. indra = "
+                         "one-code/indra-ocr (fast, ~114 MB, CPU-friendly, "
+                         "recommended); mitra = buddhist-nlp/mitra-sanskrit-ocr "
+                         "(best Sanskrit quality, needs the surya CLI with a "
+                         "vLLM server or llama.cpp GGUF backend); sansar = "
+                         "MuseMesh/sansar-ocr-2b (needs torch, ~4.5 GB); "
+                         "auto = indra, then mitra, then sansar; off = "
+                         "Tesseract only (default)")
     ap.add_argument("--sansar-ocr", action="store_true", dest="sansar_ocr",
-                    help="Use the neural Sansar OCR 2B model (MuseMesh/sansar-ocr-2b) "
-                         "for Devanagari Sanskrit pages instead of Tesseract only. "
-                         "Requires: pip install \"transformers>=5.18\" torch torchvision "
-                         "pillow numpy accelerate (first run downloads ~4.5 GB; slow on CPU)")
+                    help="Deprecated alias for --neural-ocr sansar")
     args = ap.parse_args()
 
     if not os.path.isdir(args.input):
@@ -40,9 +47,11 @@ def main():
         sys.exit(2)
 
     from metadata_extractor import text_sources
-    from metadata_extractor import sansar_ocr
+    from metadata_extractor import neural_ocr
     if args.sansar_ocr:
-        sansar_ocr.set_enabled(True)
+        neural_ocr.set_engine("sansar")
+    if args.neural_ocr != "off":
+        neural_ocr.set_engine(args.neural_ocr)
     if args.tesseract_path:
         text_sources.set_tesseract_path(args.tesseract_path)
     if args.tessdata_dir:

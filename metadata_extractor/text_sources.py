@@ -447,9 +447,9 @@ def _sanskrit_refine(png_bytes: bytes, text: str, conf: float, words: int) -> tu
     Sansar OCR 2B model runs first; otherwise (or when it fails) the
     high-quality tessdata_best Sanskrit model.  The better of the two results
     (garble-penalised) is kept; silently skipped when no model is available."""
-    from . import sansar_ocr
-    if sansar_ocr.ENABLED and not sansar_ocr._FAILED:
-        got = sansar_ocr.refine(png_bytes, text, conf, words)
+    from . import neural_ocr
+    if neural_ocr.ENABLED and neural_ocr.CHOICE != "off":
+        got = neural_ocr.refine(png_bytes, text, conf, words)
         if got is not None:
             return got
     best_dir = sanskrit_tessdata_dir()
